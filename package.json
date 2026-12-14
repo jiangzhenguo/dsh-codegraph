@@ -1,6 +1,6 @@
 {
   "name": "@jiangzhenguo/dsh-codegraph",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "description": "CodeGraph for DSH — registers native `codegraph_*` tools (core surface: status/init/sync/explore; full surface adds query/node/files/callers/callees/impact/affected/index/uninit) wrapping the `codegraph` CLI, plus a prompt front-load hook that steers structural CodeGraph context into structural prompts, so the DSH agent can bootstrap, maintain, and query a pre-indexed code knowledge graph without grepping files.",
   "keywords": [
     "dsh",
@@ -24,9 +24,12 @@
     "lib",
     "cordis.patch.yml"
   ],
+  "engines": {
+    "dsh": ">=0.0.1-rc.1 <0.4.0-0"
+  },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": ">=0.0.1-rc.1 <0.1.0 || >=0.1.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-tools": ">=0.0.1-rc.1 <0.1.0 || >=0.1.0-rc.1 <0.3.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.0.1-rc.1 <0.1.0 || >=0.1.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.0.1-rc.1 <0.1.0 || >=0.1.0-rc.1 <0.4.0-0",
     "@deepseek-ai/schemastery": ">=3.0.0 <4.0.0"
   },
   "dsh": {

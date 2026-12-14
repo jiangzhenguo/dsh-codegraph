@@ -11,18 +11,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Both lines the plugin's peer ranges admit. 0.2.0 gates installation on
-        # peerDependencies, so it must be exercised for real, not assumed.
+        # Every line the plugin's declared ranges admit. Installation gating is
+        # real (engines.dsh on 0.2.1-alpha.3+, peer ranges before that), so the
+        # boundaries must be exercised for real, not assumed.
         dsh:
           - '0.1.5-rc.3'
           - '0.2.0-rc.2'
+          - '0.3.0-rc.1'
     name: dsh ${{ matrix.dsh }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # DSH 0.3.x requires Node 24.22.3+; running the whole matrix on one
+          # modern LTS keeps the harness itself out of the compatibility story.
+          node-version: 24
 
       # The plugin wraps the real `codegraph` CLI; install it so the harness
       # exercises the actual binary on PATH.
@@ -71,7 +75,7 @@ jobs:
           npm install --no-save \
             @deepseek-ai/dsh-tools@${{ matrix.dsh }} \
             @deepseek-ai/dsh-llm@${{ matrix.dsh }} \
-            @deepseek-ai/schemastery@3.18.4
+            @deepseek-ai/schemastery@3.20.0
 
       - name: Report the DSH version under test
         run: |

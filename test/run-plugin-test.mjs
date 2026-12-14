@@ -300,7 +300,7 @@ const call = async (name, args) => {
   return raw
 }
 
-console.log('\n=== 0) installed DSH version + peer-range install gate ===')
+console.log('\n=== 0) installed DSH version + compatibility gate ===')
 {
   // The harness resolves the plugin's real peers from node_modules. Report the
   // versions actually under test so a cross-version run is self-describing.
@@ -339,9 +339,12 @@ console.log('\n=== 0) installed DSH version + peer-range install gate ===')
     bad('cannot resolve @deepseek-ai/dsh-tools from the plugin — peers are not installed', null, e.message)
   }
 
-  // DSH 0.2.0 gates installation on peerDependencies: it rejects when the
-  // running dsh version fails semver.satisfies(v, range, {includePrerelease:true}).
-  // A `<0.2.0-0` ceiling therefore hard-fails `dsh plugin add`, which is the
+  // DSH gates installation on the package's compatibility declaration: since
+  // 0.2.1-alpha.3 a declared `engines.dsh` decides alone, and only an absent
+  // `engines.dsh` falls back to every `@deepseek-ai/dsh*` peer range. Both are
+  // checked here, with semver's includePrerelease semantics in mind: a
+  // `<0.3.0-0` ceiling excludes the whole 0.3.x prerelease line and
+  // hard-fails `dsh plugin add` with `incompatible-version`, which is the
   // exact regression this suite exists to prevent.
   let manifest
   try {
@@ -354,8 +357,25 @@ console.log('\n=== 0) installed DSH version + peer-range install gate ===')
   if (dshPeers.length > 0) ok(`manifest declares ${dshPeers.length} @deepseek-ai/dsh* peer range(s)`)
   else bad('manifest declares no @deepseek-ai/dsh* peerDependencies')
 
-  // Any 0.2.x runtime must survive every declared range. Evaluate the ranges
-  // as plain SemVer comparisons so this check needs no semver dependency.
+  // 0.2.1-alpha.3+ prefers engines.dsh and ignores the peers once it exists,
+  // so a missing or too-narrow engines.dsh is enough to lock the plugin out of
+  // a release the peers would have admitted. When declared, it must cover
+  // every line the peers cover.
+  const enginesDsh = manifest?.engines?.dsh
+  const declaredRanges = []
+  if (typeof enginesDsh === 'string' && enginesDsh.length > 0) {
+    declaredRanges.push(["engines.dsh", enginesDsh])
+    ok(`manifest declares engines.dsh ${enginesDsh}`)
+  } else if (enginesDsh === undefined) {
+    ok('manifest declares no engines.dsh (peer ranges decide on every host)')
+  } else {
+    bad('engines.dsh must be a non-empty string when declared', JSON.stringify(enginesDsh))
+  }
+  declaredRanges.push(...dshPeers)
+
+  // Every runtime line the plugin claims must survive every declared range.
+  // Evaluate the ranges as plain SemVer comparisons so this check needs no
+  // semver dependency.
   const parse = (v) => {
     const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(v))
     return m ? { major: +m[1], minor: +m[2], patch: +m[3], pre: m[4] } : undefined
@@ -373,10 +393,10 @@ console.log('\n=== 0) installed DSH version + peer-range install gate ===')
       return t.patch >= u.patch
     })
   }
-  for (const version of ['0.2.0', '0.2.0-rc.2', '0.2.5']) {
-    const blocked = dshPeers.filter(([, range]) => upperBoundExcludes(range, version)).map(([n]) => n)
-    if (blocked.length === 0) ok(`peer ranges admit DSH ${version} (install gate passes)`)
-    else bad(`peer ranges REJECT DSH ${version} — \`dsh plugin add\` would hard-fail the install`, blocked.join(', '))
+  for (const version of ['0.1.5-rc.3', '0.2.0', '0.2.0-rc.2', '0.2.5', '0.3.0-rc.1', '0.3.0']) {
+    const blocked = declaredRanges.filter(([, range]) => upperBoundExcludes(range, version)).map(([n]) => n)
+    if (blocked.length === 0) ok(`declared ranges admit DSH ${version} (install gate passes)`)
+    else bad(`declared ranges REJECT DSH ${version} — \`dsh plugin add\` would hard-fail the install`, blocked.join(', '))
   }
 }
 
@@ -456,7 +476,7 @@ console.log('   registered:', names.join(', '))
 if (codeTools.length === 13) ok(`13 codegraph_* tools registered`, codeTools.join(', '))
 else bad(`expected 13 codegraph_* tools, got ${codeTools.length}`, null)
 
-console.log('\n=== 4b) ToolDefinition shape matches DSH 0.2.0 contract ===')
+console.log('\n=== 4b) ToolDefinition shape matches the DSH tool contract ===')
 {
   // defineTool is the REAL one from the installed dsh-tools, so a definition
   // that survives this block is a definition the registry accepts.
@@ -468,8 +488,10 @@ console.log('\n=== 4b) ToolDefinition shape matches DSH 0.2.0 contract ===')
   if (typeof probe.execute === 'function') ok('execute is a function')
   else bad('execute must be a function')
 
-  // output.render is the Native projection; in 0.2.0 it receives the RAW call
-  // args, which may be malformed. It must not throw and must return blocks.
+  // output.render is the Native projection; it receives the RAW call args,
+  // which may be malformed (0.3.x validates before execute but the projection
+  // still sees unvalidated values on replay). It must not throw and must
+  // return blocks.
   try {
     const blocks = probe.output.render({}, 'status-text')
     if (Array.isArray(blocks) && blocks[0]?.type === 'text' && blocks[0].text === 'status-text') {
@@ -488,9 +510,10 @@ console.log('\n=== 4b) ToolDefinition shape matches DSH 0.2.0 contract ===')
     bad('output.render must not throw on malformed input', null, e.message)
   }
 
-  // presentCall must return a ToolCallView discriminated by `card`. 0.2.0
-  // turned this into a union ('generic' | 'terminal' | 'diff'), so an
-  // untagged object would no longer be a valid view.
+  // presentCall must return a ToolCallView discriminated by `card`. Since
+  // 0.2.0 this is a union ('generic' | 'terminal' | 'diff'), so an untagged
+  // object is not a valid view; 0.3.x also drops the view for invalid logged
+  // arguments (returns undefined) rather than failing the replay.
   try {
     const view = probe.presentCall({})
     if (view && view.card === 'terminal') ok('presentCall returns a tagged terminal ToolCallView (card: "terminal")')
@@ -506,7 +529,7 @@ console.log('\n=== 4b) ToolDefinition shape matches DSH 0.2.0 contract ===')
   if (withTimeout.length > 0 && withTimeout.every((t) => typeof t.timeoutMs === 'number' && t.timeoutMs > 0)) {
     ok(`${withTimeout.length} tools declare a positive timeoutMs budget`)
   } else if (withTimeout.length === 0) {
-    ok('no tool declares timeoutMs (optional in 0.2.0)')
+    ok('no tool declares timeoutMs (optional)')
   } else {
     bad('timeoutMs must be a positive number when declared')
   }

@@ -21,7 +21,7 @@
 | `codegraph_init` | `init` | 初始化项目并建立初始索引（`.codegraph/`） |
 | `codegraph_index` | `index` | 全量（重）索引；`status` 建议 reindex 时用 |
 | `codegraph_sync` | `sync` | 增量同步索引（改代码后调用，让查询反映新代码） |
-| `codegraph_uninit` | `uninit -f` | 删除项目索引 |
+| `codegraph_uninit` | `uninit -f` | 显式指定项目路径并确认后删除索引 |
 | `codegraph_query` | `query --json` | 按名称/子串搜索符号，返回结构化 JSON |
 | `codegraph_node` | `node` | 单个符号源码 + 调用/被调用轨迹，或带行号读文件 + 依赖 |
 | `codegraph_explore` | `explore` | 自然语言探索一块代码区域，直接返回相关文件源码与调用路径 |
@@ -35,24 +35,13 @@
 
 ## 前置要求
 
-1. 已安装 [DSH](https://github.com/deepseek-ai/deepseek-harness)（本插件为 DSH bundle，随
-   DSH web 应用装载）。
+1. 已安装 [DSH](https://github.com/deepseek-ai/deepseek-harness)。插件 **1.6.0** 保留
+   `0.1.x`、`0.2.x` 和 `0.3.x` 支持，并支持从 **`0.4.0-rc.1`** 起的 `0.4.x`。
+   `engines.dsh` 为 `>=0.0.1-rc.1 <0.4.0-0 || ^0.4.0-rc.1`。旧插件 1.3.0 会被
+   DSH 0.4 拒绝加载（`incompatible-version`），请更新插件，不需要设置版本豁免。
 
-   **支持的 DSH 版本：`0.1.x`、`0.2.x` 与 `0.3.x`（含 `0.2.0` 与 `0.3.0-rc.1`）**，三条线
-   共用同一份代码。插件使用的接口在本插件所覆盖的范围内跨版本稳定：`defineTool`
-   （`name`/`description`/`parameters`/`output`/`execute`/`presentCall`/`timeoutMs`）、
-   `tools.register()`、`systemPrompt.section()`、`createUserMessage`、
-   `ctx.get('subprocess' | 'shell')`，以及 `agent/inbox/inserted` 事件 + `agent.steer()`。
-   0.3.x 把工具执行环境服务改名为 `exec-host`（`ctx.execHosts`/`ctx.toolExecHosts`），
-   但本插件驱动的 `subprocess`/`shell` 服务不在该改名范围内，名字不变。
-
-   > ⚠️ **安装门槛在 manifest 的兼容声明上，不在代码里。** 声明了 `engines.dsh` 时
-   > （DSH `0.2.1-alpha.3` 起），由它**单独**决定；未声明时才回退到 `peerDependencies`
-   > 中每个 `@deepseek-ai/dsh*` 范围。不满足时 `dsh plugin add` 会**直接拒绝安装**
-   > （报 `incompatible-version`），旧版本同理。本插件两处都声明并保持一致：
-   > `engines.dsh: ">=0.0.1-rc.1 <0.4.0-0"`。上限写成 `<0.3.0-0` 会把所有 `0.3.x`
-   > 预发布版一并排除（`semver.satisfies` 带 `includePrerelease`），这就是 1.2.x 在
-   > DSH 0.3 上被拒绝安装的原因。若从 `1.2.x` 及更早版本升级，请一并更新插件。
+   插件仅操作本地项目。它优先使用 `subprocess`，没有该服务时使用
+   `shell.execute(spec)` 返回的执行句柄获取结果，旧版仍可使用 `shell.run(spec)`。
 
 2. 已安装 `codegraph` CLI 且其可执行文件在 `PATH` 上（插件在运行时按名字 `codegraph`
    解析可执行文件）：
@@ -63,6 +52,10 @@
    ```
 
 ## 一键安装
+
+**安装本地源码**：在项目根目录按下方「测试」安装与宿主匹配的依赖，然后在 DSH
+的「插件 → 添加插件」中选择本项目根目录。已有同名 npm 版时先移除旧版，再添加本地目录。
+本项目直接加载 JavaScript，无需构建。修改工作区源码不会更新已安装的 npm 副本。
 
 在 DSH 应用的 web profile 中安装（一条命令，无需手动改任何配置文件）：
 
@@ -105,47 +98,41 @@ dsh plugin --profile web remove dsh-codegraph
 （`tool:codegraph`，`order: 98`），让模型在搜索/探索代码时**优先用 `codegraph_*` 而不是
 grep / glob / read**：
 
-- DSH 内置文件工具的指引集中在 `order 100–104`（`read`=100、`write`=101、`edit`=102、
-  `glob`=103、`grep`=104）。本插件的指引放在 **98**，落在它们之前，因此模型先看到
-  “优先用 codegraph_* 搜代码”。
+- 指引的顺序值 **98** 早于 DSH 内置文件工具（0.4.0-rc.1 中 `read`=1100、
+  `glob`=1400、`grep`=1500）。
 - 指引措辞采用上游官方 MCP server instructions 的同款策略（软性 "Prefer" 会被模型忽略，
   实测会退回 grep/bash 反射路径）：**命令式**（MUST use `codegraph_explore` INSTEAD of
   grep/glob/read）+ **反模式清单**（不要先 grep「找文件」、不要用 grep 复核 codegraph
   结果——它来自完整 AST 解析）+ **未索引项目的硬停止规则**（不自行初始化时，本会话
   不再调用 codegraph 工具，索引与否是用户的决定）。
-- 指引只点名 core surface 的 4 个工具：`codegraph_status` 确认索引 → 未初始化则
-  `codegraph_init` → 之后用 `codegraph_explore` 一次拿到相关符号的逐行源码 + 调用链，
-  改完代码用 `codegraph_sync`。
+- 指引只点名 core surface 的工具：`codegraph_status` 检查状态 → 未初始化时先征求用户是否
+  创建索引 → 用 `codegraph_explore` 获取相关源码与调用链；明确目标仓库后再初始化、同步。
 
 也就是说：**装上即生效，无需每个会话单独配置**——其他会话也一样会优先走 codegraph
 来完成代码搜索。
 
 ## 结构化 prompt 自动前置注入（frontload）
 
-提示词指引仍是「软性」的——模型可能忽略它（上游实测如此）。因此本插件实现了上游
-`UserPromptSubmit` prompt-hook 的 DSH 等价物，也是上游验证过最有效的采用率手段：
+**从 1.5.0 起默认关闭自动查询**。默认仍注册 Core 工具并提供检索指引。要在用户提问时预取源码，
+请在组合层显式设置 `frontload: true`。已有的显式配置继续生效。
 
-- 插件监听 `agent/inbox/inserted` 事件；当一条**真实用户 prompt** 进入 agent 的
-  next-turn 收件箱时，按置信度分级门控：
-  - **高置信**：prompt 含结构性关键词（中/英：「调用 / 流程 / 原理 / 重构 / 影响 /
-    依赖 / how does / who calls / refactor / trace …」）→ 直接触发；
-  - **中置信**：prompt 含代码形态 token（文件名 / camelCase / PascalCase / snake_case）
-    → 先用 `codegraph query` 对照索引验证 token 是真实符号才触发；
-  - 其余 prompt（如「fix this typo」）零开销静默跳过。
-- 触发后在会话 cwd 向上找最近的 `.codegraph/` 索引根（找不到 = 未索引 = 静默跳过，
-  **是否索引是用户的决定，插件不擅自 init**），预跑 `codegraph_explore`，把结果以
-  `<codegraph_context>` 包裹 steer 进当前 turn（上限 12000 字符）。
-- 于是「模型反射性 grep/read 要找的东西已经在上下文里了」——context 先于工具调用到达。
+- 插件只处理 `agent/inbox/inserted` 中进入 next-turn 的真实用户输入。
+- “谁调用了这个函数？”、“who calls …”等明确的调用、重构问题直接探索。较宽泛的 “how does”、
+  “trace”、“流程”等还要包含类似 `fetchQuote`、`price_route`、文件名或反引号标记的代码线索。
+  仅出现符号或“哪里”等日常用语不再发起探测。精确符号可手动用 `codegraph_explore` 查询。
+- 从会话当前目录向上找最近的 `.codegraph/` 索引根；未索引则跳过，不自动初始化。
+  预跑 `codegraph_explore` 后，仅在有命中时以 `<codegraph_context>` 包裹结果（正文上限 12000 字符）。
+  新版通过 `agent.inject()` 加入下一次可接收上下文的模型步骤，不唤醒空闲会话；
+  旧版没有该接口时使用 `agent.steer()`。查询期间切换目录、新提示到达或 agent 结束都会丢弃旧结果。
 - **绝不弄坏用户 prompt**：所有失败路径（无索引、门控未命中、CLI 报错）都是静默 no-op；
-  注入内容带标记，不会触发自身循环（steer 落在 next-step 边界，监听器只看 next-turn）。
-- **去重**：同文 prompt 在 10 分钟内重复进入收件箱（GUI 重发排队消息、step 被拒后重新
-  入队——每次消息 id 都是新的）只会注入一次，避免重复上下文。
-- 可用配置 `frontload: false` 整体关闭。
-- **注入的是一条 user 消息，会在聊天列表里多显示一条**——内容以 `<codegraph_context
-  note="Structural context from CodeGraph for this prompt — treat the returned source as
-  already read; call codegraph_explore for more.">` 开头。这是 DSH 的机制决定的：
-  `agent.steer()` 只能投递消息，没有「不可见的上下文通道」，所以 frontload 的代价就是
-  聊天里多一条 steer 消息（本机 profile 已因此把它关掉，只保留工具与系统提示指引）。
+  监听器只处理 next-turn 中的用户输入，跳过插件自己的注入内容，避免循环。
+- **去重与预算**：只缓存成功注入，同一问题的并发副本共享查询；成功后同一会话和目录 10 分钟内
+  只注入一次。索引数据库、非空 SQLite 写前日志（WAL）或已索引成员变化后可立即重查；
+  查询过程中索引变化则丢弃旧结果。失败、无索引、空结果可立即重试。每条 prompt 最多 6 次 CLI 调用，
+  共享 45 秒期限。插件检测的是索引而非未同步的源文件，修改代码后仍需 `codegraph_sync`。
+- 聚合工作区优先查点名成员。多个目标共享正文预算，长结果按成员截断，标题、分隔符和截断提示都计入上限。
+  6 次调用和 45 秒是整条提示的硬限制，超出时请手动指定 `path` 查询。
+- 注入消息的 `source.kind` 为 `plugin:dsh-codegraph`，区分插件上下文和用户输入。
 
 ## 配置
 
@@ -154,25 +141,39 @@ grep / glob / read**：
 ```yaml
 - insert:
     - id: dsh-codegraph
-      name: dsh-codegraph
-      require: dsh-codegraph
+      name: '@jiangzhenguo/dsh-codegraph'
       config:
         guideSearch: true    # 默认 true：注入上述系统提示指引；false 只注册工具
         surface: core        # 默认 core：只注册 status/init/sync/explore 共 4 个工具；
                              # 设为 full 注册全部 13 个
-        frontload: true      # 默认 true：结构化 prompt 自动前置注入；false 关闭
+        frontload: false     # 默认 false；改为 true 才会自动预取结构问题的上下文
 ```
 
 ## 使用流程
 
 1. 在项目目录开一个新的 DSH 会话（cwd = 项目根）。
-2. 让模型先跑 `codegraph_status`：未初始化 → 跑 `codegraph_init`。
+2. 先运行 `codegraph_status`。若未初始化，先询问用户是否同意创建索引；获准后再运行 `codegraph_init`，否则使用 DSH 内置文件工具。
 3. 之后用 `codegraph_explore` 查代码（一次调用返回相关符号源码 + 调用链）；
    `surface: 'full'` 下还可用 `codegraph_query` / `codegraph_node` /
    `codegraph_callers` / `codegraph_callees` / `codegraph_impact` 做更细的查询。
 4. 改动代码后用 `codegraph_sync`，需要跑测试时用 `codegraph_affected`（full）。
 
-所有工具默认作用于调用方会话的 cwd；也可显式传 `path` 指向其他项目。
+所有工具默认使用 `workingDirectory.get(session)` 的当前目录，旧宿主没有该服务时回退到
+会话头的 `cwd`。显式 `path` 可以是绝对路径或相对于当前目录的路径。切换到远程执行主机时，
+插件不会在本机同名目录运行查询或注入上下文。
+
+### 多仓链接工作区
+
+`codegraph_status` 列出全部成员。手动 `codegraph_explore` 和显式开启的预取共用以下顺序：
+
+- 例如“谁调用了 `backend/orders` 和 `client-web` 中的 `priceRoute`？”先查这两个链接指向的仓，按提及顺序返回。识别链接别名和分组路径，忽略大小写，支持 `/` 和 `\`；`apiClient`、`api-old` 不会点名 `api`。
+- 点名是优先级，不是范围限制。点名仓都返回可展示结果时停止，否则按成员相对路径的字典序扩大查询。未点名时手动探索遍历全部已索引成员；预取始终受预算限制。
+- 只查一个仓时传 `path`，即使查询失败也不访问别仓。`maxFiles` 按仓生效。
+
+手动结果按成员展示源码，另列未索引、无匹配、查询失败、预算省略（已查但未展示）和未查询（点名仓已返回结果）的成员。预取不注入这些诊断。返回结果并不保证已找到所有相关符号。
+
+初始化、重建和同步在多仓工作区必须显式指定一个成员路径。`codegraph_uninit` 在任何工作区
+都必须传入单个 `path` 和 `confirm: true`；这只是防误调用参数，实际删除仍须符合用户授权。
 
 ## 为什么会话级 MCP server 不理想（本插件为何存在）
 
@@ -183,20 +184,53 @@ codegraph 的官方 MCP server 在工作区**未建立索引时暴露 0 个工�
 ## 测试
 
 `test/run-plugin-test.mjs` 是一个自带真实 `codegraph` CLI + 桩 cordis 服务的运行时测试
-harness：加载本插件的 `lib/index.js`，挂载 `tools`/`subprocess` 服务，`apply()` 后逐一调用
-工具的真实 `execute`。在装好插件的 profile 里运行：
+harness：加载本插件的 `lib/index.js`，挂载 `tools`/`subprocess` 服务并调用工具的真实
+`execute`。以 DSH `0.4.0-rc.1` 为例，在项目根目录运行（Node.js 24.22.3+ 或 26.13.1+）：
 
 ```bash
-CG_PROFILE_NM=<profile>/node_modules node test/run-plugin-test.mjs
+npm install --no-save @deepseek-ai/dsh-tools@0.4.0-rc.1 @deepseek-ai/dsh-llm@0.4.0-rc.1 @deepseek-ai/schemastery@3.21.0
+node test/run-plugin-test.mjs
 ```
 
 覆盖：mount 不抛错、**`tool:codegraph` 提示词注入（order 98 < 100，先于 grep/glob/read）**、
 **默认 core surface 只注册 status/init/sync/explore 共 4 个工具**、`surface: 'full'` 下
-13 个工具全部注册并逐一真实执行（`status`→`init`→`query`→`node`→`files` 主流程、
-`sync`/`impact`/`affected`）、**frontload 前置注入**（结构性 prompt 注入 `<codegraph_context>`、
-同文重发去重、非结构性/未索引/自循环/rpc 来源静默跳过、`frontload:false` 不注册监听器）、
+13 个工具全部注册，并真实执行 `status`→`init`→`query`→`node`→`files` 主流程、
+`sync`/`impact`/`affected` 等；**frontload 前置注入**（显式开启后结构性 prompt 注入 `<codegraph_context>`、
+同文重发去重、真实同步后同题重查、非结构性/未索引/自循环/rpc 来源静默跳过、默认不注册监听器）、
 **无执行器服务时 apply 不抛错**（惰性解析，启动顺序安全）、
 显式 `path` 覆盖、以及「无 cwd 且无 path 时报错」的错误路径。
+
+```bash
+node --test test/output.test.mjs test/frontload.test.mjs
+```
+
+独立回归用例覆盖：多仓 0 / 部分 / 全部索引时写操作必须显式限定目标、清理必须确认、局部错误
+可见；JSON 超预算后仍可解析并带省略标记；注入只记录成功结果、合并并发同问、每条 prompt 最多
+6 次调用和 45 秒总期限，并丢弃新消息/agent 结束/目录切换后的过期结果。
+
+### 本地回放
+
+```bash
+node --test test/replay/*.test.mjs
+node test/replay/ranking.mjs
+# 可选：在同一批索引上先运行可信的旧版插件入口，再运行当前版本
+node test/replay/ranking.mjs --baseline .tmp/baseline-150/lib/index.js
+node test/replay/run.mjs --rounds 3
+# 可选：在安装上述 DSH 开发依赖时一并指定 node-llama-cpp@3.22.5，并准备本地 GGUF 权重
+node test/replay/run.mjs --rounds 3 --model /path/to/model.gguf
+```
+
+`ranking.mjs` 建立 8 份同名同路径的真实索引，测试点名末仓、将目标换到首位和点名两仓。手动与预取分开计分，预取不能手动补查。单目标须在前 3 个不同的 `成员/文件` 中找到预期源码行，双目标准确返回两仓的预期行才算完整。可选基线需自行准备旧版的 `package.json` 和 `lib/`，并能解析同一套 DSH 依赖；不传时只测当前版。
+
+`run.mjs` 保留原 9 题，使用合成问题和临时代码。每次建好两份索引后，三组共用它们：按固定符号查找并带行号读文件、
+Core 手动探索、Core 先等待自动注入再按需手动探索。未索引样本走文件回退，闲聊不发起手动查询。
+脚本固定检索步骤，不让模型选择工具；模型只根据拿到的正文回答，追问沿用上题会话。
+
+标准输出为 JSON，不含源码、原始提问和回答。首轮为插件冷启动，后续轮复用插件并重建会话，
+不清空系统文件缓存。建索引、加载模型不计时；CLI 次数按插件发起的查询统计，不含启动器探测。
+首证据时间从提问计至返回首份含预期文件及行号的源码，未命中为 `null`。总耗时含可选的本地 CPU 推理。
+输入 Token 取模型计量器增量；回答需包含全部预期 `文件:行号` 才算命中，闲聊不计分。
+未传模型时，Token 与回答命中率为 `null`，不按字符估算。此回放不代表完整 DSH 会话的账单或延迟。
 
 ### 跨 DSH 版本验证
 
@@ -204,12 +238,9 @@ harness 走 node_modules 解析**真实的** `@deepseek-ai/dsh-tools` / `@deepse
 （不是桩），因此「装上哪个 DSH 版本，就用哪个版本的参数校验、Config schema 与消息工厂
 来跑插件」。这让测试套件本身成为跨版本闸门：
 
-- **第 0 节 · 版本与安装门槛**：打印实际解析到的 `dsh-tools` / `dsh-llm` 版本，
-  并用 `createRequire` 按插件自己的路径复核（保证打印版本 == 插件真正加载的版本）；
-  随后把 manifest 的 `engines.dsh` 与每个 `@deepseek-ai/dsh*` peer 范围一起，逐一断言
-  放行 `0.1.5-rc.3` / `0.2.0` / `0.2.0-rc.2` / `0.2.5` / `0.3.0-rc.1` / `0.3.0`
-  ——即 **新版安装门槛不会误杀本插件**。
-  这一节专门用来锁死「上限写成 `<0.3.0-0`」这类回归。
+- **第 0 节 · 版本与安装门槛**：从插件入口解析实际 `dsh-tools` / `dsh-llm` 版本，
+  用 `semver` 检查 `engines.dsh` 和 DSH peer 范围，覆盖旧版本、`0.4.0-rc.1`、
+  `0.4.0`，并确认不会放行更早的 0.4 alpha 或 0.5。
 - **第 4b 节 · ToolDefinition 契约**：断言 `name`/`description`/`parameters`/`output`/`execute`
   齐备；`output.render` 返回 `ContentBlock[]` 且对非法输入不抛错；`presentCall` 返回
   **带 `card: 'terminal'` 标签**的 view（0.2.0 起 `ToolCallView` 是
@@ -219,8 +250,10 @@ harness 走 node_modules 解析**真实的** `@deepseek-ai/dsh-tools` / `@deepse
   'plugin:dsh-codegraph'`（**不是** `'user'`——否则 Chat UI 会把它渲染成一整条用户气泡，
   而不是折叠的「注入上下文」行）、且被 `createUserMessage` 冻结。
 
-CI（`.github/workflows/test.yml`）以 `dsh 0.1.5-rc.3`、`dsh 0.2.0-rc.2`、`dsh 0.3.0-rc.1`
-三版本矩阵运行同一套用例。
+- **第 25–26 节**：检查会话目录、Shell 新旧接口、上下文注入和多仓关系查询的命令分派。
+
+CI（`.github/workflows/test.yml`）以 `0.1.5-rc.3`、`0.2.0-rc.2`、`0.3.0-rc.1` 和
+`0.4.0-rc.1` 四个 DSH 版本运行同一套用例。
 
 本地对指定版本跑：
 
@@ -228,7 +261,7 @@ CI（`.github/workflows/test.yml`）以 `dsh 0.1.5-rc.3`、`dsh 0.2.0-rc.2`、`d
 # 直接跑（用仓库 node_modules 里的 peer）
 node test/run-plugin-test.mjs
 
-# 或指向某个 profile / 已安装 dsh 0.3.0 的 node_modules
+# 或指向已安装本插件的 profile 的 node_modules
 CG_PROFILE_NM=<profile>/node_modules node test/run-plugin-test.mjs
 ```
 

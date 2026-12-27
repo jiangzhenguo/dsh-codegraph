@@ -7,8 +7,8 @@
 # (node half, lib/index.js) into the host cordis composition. No manual
 # dependency or patch edits are needed after install.
 #
-# The node half registers the 13 model-visible `codegraph_*` tools. There is
-# no browser/client half.
+# The node half registers four `codegraph_*` tools by default (13 in full mode).
+# There is no browser/client half.
 - insert:
     - id: dsh-codegraph
       name: '@jiangzhenguo/dsh-codegraph'

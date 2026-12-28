@@ -1,6 +1,6 @@
 {
   "name": "@jiangzhenguo/dsh-codegraph",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "CodeGraph for DSH — registers a compact core set of native `codegraph_*` tools (optionally the full set) and bounded prompt context, letting agents inspect and maintain a pre-indexed code knowledge graph.",
   "keywords": [
     "dsh",
@@ -28,8 +28,8 @@
     "dsh": ">=0.0.1-rc.1 <0.4.0-0 || ^0.4.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": ">=0.0.1-rc.1 <0.1.0 || >=0.1.0-rc.1 <0.4.0-0 || ^0.4.0-rc.1",
-    "@deepseek-ai/dsh-tools": ">=0.0.1-rc.1 <0.1.0 || >=0.1.0-rc.1 <0.4.0-0 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-llm": ">=0.0.1-rc.1 <0.1.0 || >=0.1.0-rc.1 <0.4.0-0 || 0.1.5-rc.3 || 0.2.0-rc.2 || 0.3.0-rc.1 || ^0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": ">=0.0.1-rc.1 <0.1.0 || >=0.1.0-rc.1 <0.4.0-0 || 0.1.5-rc.3 || 0.2.0-rc.2 || 0.3.0-rc.1 || ^0.4.0-rc.1",
     "@deepseek-ai/schemastery": ">=3.0.0 <4.0.0"
   },
   "devDependencies": {

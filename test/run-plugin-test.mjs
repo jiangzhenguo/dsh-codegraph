@@ -13,7 +13,7 @@ import assert from 'node:assert/strict'
 import { runProc, subprocessService, testWorkspace } from './cli.mjs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { existsSync, readFileSync, realpathSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import semver from 'semver'
 
@@ -188,12 +188,15 @@ console.log('\n=== 0) installed DSH version + compatibility gate ===')
     ['engines.dsh', manifest.engines.dsh],
     ...Object.entries(manifest.peerDependencies).filter(([n]) => n === '@deepseek-ai/dsh' || n.startsWith('@deepseek-ai/dsh-'))
   ]
+  const releases = ['0.1.5-rc.3', '0.2.0-rc.2', '0.3.0-rc.1', '0.4.0-rc.1']
   for (const peer of ['@deepseek-ai/dsh-tools', '@deepseek-ai/dsh-llm']) {
-    if (semver.satisfies('0.4.0-rc.1', manifest.peerDependencies[peer])) ok(`npm accepts ${peer}@0.4.0-rc.1`)
-    else bad(`npm rejects ${peer}@0.4.0-rc.1`)
+    for (const version of releases) {
+      if (semver.satisfies(version, manifest.peerDependencies[peer])) ok(`npm accepts ${peer}@${version}`)
+      else bad(`npm rejects ${peer}@${version}`)
+    }
   }
   const accepts = (range, version) => semver.satisfies(version, range, { includePrerelease: true })
-  for (const version of new Set(['0.1.5-rc.3', '0.2.0', '0.2.0-rc.2', '0.2.5', '0.3.0-rc.1', '0.3.0', '0.4.0-rc.1', '0.4.0', toolsVersion])) {
+  for (const version of new Set([...releases, '0.2.0', '0.2.5', '0.3.0', '0.4.0', toolsVersion])) {
     const blocked = declaredRanges.filter(([, range]) => !accepts(range, version)).map(([n]) => n)
     if (blocked.length === 0) ok(`declared ranges admit DSH ${version} (install gate passes)`)
     else bad(`declared ranges REJECT DSH ${version} — \`dsh plugin add\` would hard-fail the install`, blocked.join(', '))
@@ -346,13 +349,46 @@ console.log('\n=== 4b) ToolDefinition shape matches the DSH tool contract ===')
   }
 }
 
-console.log('\n=== 5) codegraph_status (not yet indexed) ===')
-try {
-  const s = await call('codegraph_status', {})
-  console.log('   status output:', s.slice(0, 220))
-  ok('codegraph_status ran')
-} catch (e) {
-  bad('codegraph_status', null, e.message)
+function simulatedPlugin(failPath, explore) {
+  const tools = []
+  const commands = []
+  const sub = {
+    async resolveExecutable() { return 'codegraph' },
+    spawn({ argv }) {
+      const command = argv[1]
+      const pathFlag = argv.indexOf('--path')
+      const target = pathFlag >= 0 ? argv[pathFlag + 1] : argv[argv.length - 1]
+      commands.push({ command, target, argv: [...argv] })
+      const result = command === 'explore' ? explore(target) : undefined
+      const failed = result === null || (failPath !== undefined && realpathSync(target) === realpathSync(failPath))
+      const text = result ?? (failed
+        ? ''
+        : command === 'status'
+          ? JSON.stringify({ initialized: existsSync(join(target, '.codegraph', 'codegraph.db')), projectPath: target })
+          : JSON.stringify({ command, target, hits: [{ name: 'multiply', filePath: 'src/math.ts', startLine: 1 }], detail: 'x'.repeat(2200) }))
+      const collected = {
+        stdout: { readFrom: () => ({ text }) },
+        stderr: { readFrom: () => ({ text: failed ? 'simulated member failure' : '' }) }
+      }
+      return { collected, done: Promise.resolve({ exitCode: failed ? 1 : 0 }) }
+    }
+  }
+  plugin.apply({
+    tools: { register(tool) { tools.push(tool) } },
+    get(name) { return name === 'subprocess' ? sub : undefined }
+  }, { guideSearch: false, frontload: false, surface: 'full' })
+  return { tools, commands }
+}
+
+console.log('\n=== 5) codegraph_status (unindexed, simulated CLI) ===')
+{
+  // Real CLI status can report the enclosing checkout's index, even 12 levels up.
+  const { tools, commands } = simulatedPlugin()
+  const status = JSON.parse(await tools.find(t => t.name === 'codegraph_status').execute({}, makeExec()))
+  assert.equal(status.initialized, false)
+  assert.equal(status.projectPath, sessionCwd)
+  assert.equal(commands.length, 1)
+  ok('unindexed status targets the fixture, not a parent index')
 }
 
 console.log('\n=== 6) codegraph_init (bootstrap the index) ===')
@@ -366,9 +402,10 @@ try {
 
 console.log('\n=== 7) codegraph_status (indexed) ===')
 try {
-  const s = String(await call('codegraph_status', {}))
-  console.log('   status:', s.slice(0, 260))
-  ok('codegraph_status after init')
+  const status = JSON.parse(await call('codegraph_status', {}))
+  assert.equal(status.initialized, true)
+  assert.equal(realpathSync(status.projectPath), realpathSync(sessionCwd))
+  ok('real CLI reports the initialized fixture', status.projectPath)
 } catch (e) {
   bad('codegraph_status after init', null, e.message)
 }
@@ -391,20 +428,18 @@ try {
   bad('codegraph_node', null, e.message)
 }
 
-console.log('\n=== 10) codegraph_callers(double) & codegraph_callees(multiply) ===')
-try {
-  const c = String(await call('codegraph_callers', { symbol: 'double' }))
-  console.log('   callers(double):', c.slice(0, 200))
-  ok('codegraph_callers ran')
-} catch (e) {
-  bad('codegraph_callers', null, e.message)
-}
-try {
-  const c = String(await call('codegraph_callees', { symbol: 'multiply' }))
-  console.log('   callees(multiply):', c.slice(0, 200))
-  ok('codegraph_callees ran')
-} catch (e) {
-  bad('codegraph_callees', null, e.message)
+console.log('\n=== 10) relation direction: main → double → multiply ===')
+for (const [direction, expected] of [['callers', 'main'], ['callees', 'multiply']]) {
+  const name = `codegraph_${direction}`
+  const args = { symbol: 'double' }
+  // Old CLIs can return no edges; verify dispatch even when the graph is empty.
+  const { tools, commands } = simulatedPlugin()
+  await tools.find(t => t.name === name).execute(args, makeExec())
+  assert.deepEqual(commands.map(c => [c.command, c.argv.at(-1)]), [[direction, 'double']])
+  const result = JSON.parse(await call(name, args))
+  const edges = result[direction] ?? result
+  if (Array.isArray(edges) && edges.length) assert.ok(edges.some(edge => edge.name === expected), `${direction}(double) must include ${expected}`)
+  ok(`${direction}(double) dispatches the correct command`, `${edges.length ?? 0} edges`)
 }
 
 console.log('\n=== 11) codegraph_explore("math utilities") ===')
@@ -801,55 +836,40 @@ console.log('\n=== 26) multi-repo status, safe mutations and relation JSON ===')
     workspaces[state] = { root, members }
   }
 
-  function simulatedPlugin(failPath, explore) {
-    const tools = []
-    const commands = []
-    const sub = {
-      async resolveExecutable() { return 'codegraph' },
-      spawn({ argv }) {
-        const command = argv[1]
-        const pathFlag = argv.indexOf('--path')
-        const target = pathFlag >= 0 ? argv[pathFlag + 1] : argv[argv.length - 1]
-        commands.push({ command, target, argv: [...argv] })
-        const result = command === 'explore' ? explore(basename(target)) : undefined
-        const failed = result === null || (failPath !== undefined && realpathSync(target) === realpathSync(failPath))
-        const text = result ?? (failed
-          ? ''
-          : command === 'status'
-            ? JSON.stringify({ initialized: existsSync(join(target, '.codegraph', 'codegraph.db')), projectPath: target })
-            : JSON.stringify({ command, target, hits: [{ name: 'multiply', filePath: 'src/math.ts', startLine: 1 }], detail: 'x'.repeat(2200) }))
-        const collected = {
-          stdout: { readFrom: () => ({ text }) },
-          stderr: { readFrom: () => ({ text: failed ? 'simulated member failure' : '' }) }
-        }
-        return { collected, done: Promise.resolve({ exitCode: failed ? 1 : 0 }) }
-      }
-    }
-    plugin.apply({
-      tools: { register(tool) { tools.push(tool) } },
-      get(name) { return name === 'subprocess' ? sub : undefined }
-    }, { guideSearch: false, frontload: false, surface: 'full' })
-    return { tools, commands }
+  {
+    const root = join(fixture.path, 'pnpm-single')
+    const dependency = join(root, 'node_modules', '.pnpm', 'foo', 'node_modules', 'foo')
+    mkdirSync(dependency, { recursive: true })
+    symlinkSync(dependency, join(root, 'node_modules', 'foo'), 'junction')
+    const { tools, commands } = simulatedPlugin()
+    const exec = makeExec()
+    exec.agent.session.header.cwd = root
+    const status = JSON.parse(await tools.find(t => t.name === 'codegraph_status').execute({}, exec))
+    assert.equal(status.initialized, false)
+    await tools.find(t => t.name === 'codegraph_init').execute({}, exec)
+    assert.deepEqual(commands.map(c => [c.command, c.target]), [['status', root], ['init', root]])
+    ok('pnpm dependency links are not workspace members during status or init')
   }
 
   for (const [state, { root, members }] of Object.entries(workspaces)) {
     const { tools, commands } = simulatedPlugin()
     const exec = makeExec()
     exec.agent.session.header.cwd = root
-    const status = JSON.parse(await tools.find((t) => t.name === 'codegraph_status').execute({}, exec))
-    assert.equal(status.mode, 'multi-repo')
-    assert.equal(status.projects.length, members.length)
-    assert.deepEqual(status.projects.map((p) => p.status.initialized), members.map(([, target]) => existsSync(join(target, '.codegraph', 'codegraph.db'))))
-    ok(`multi-repo ${state} status reports every member and initialized flag`)
-
-    for (const name of ['codegraph_init', 'codegraph_index', 'codegraph_sync']) {
+    for (const args of [{}, { path: '.' }, { path: root }]) {
+      const status = JSON.parse(await tools.find(t => t.name === 'codegraph_status').execute(args, exec))
+      assert.equal(status.mode, 'multi-repo')
+      assert.deepEqual(status.projects.map(p => p.member), members.map(([name]) => name))
+      assert.deepEqual(status.projects.map(p => p.status.initialized), members.map(([, target]) => existsSync(join(target, '.codegraph', 'codegraph.db'))))
       const before = commands.length
-      await assert.rejects(tools.find((t) => t.name === name).execute({}, exec), /explicit|member|single|multi/i)
+      for (const name of ['codegraph_init', 'codegraph_index', 'codegraph_sync']) {
+        await assert.rejects(tools.find(t => t.name === name).execute(args, exec), /explicit|member|single|multi/i)
+      }
+      await assert.rejects(tools.find(t => t.name === 'codegraph_uninit').execute({ ...args, confirm: true }, exec), /explicit|member|single|multi/i)
       assert.equal(commands.length, before)
     }
-    await assert.rejects(tools.find((t) => t.name === 'codegraph_uninit').execute({ confirm: true }, exec), /explicit|member|single|multi/i)
+    ok(`multi-repo ${state} status lists members for implicit, relative and absolute roots`)
     await assert.rejects(tools.find((t) => t.name === 'codegraph_uninit').execute({ path: members[0][1] }, exec), /confirm/i)
-    ok(`multi-repo ${state} rejects implicit mutations and unconfirmed cleanup without starting CLI`)
+    ok(`multi-repo ${state} rejects root mutations and unconfirmed cleanup without starting CLI`)
   }
 
   const explicit = simulatedPlugin()
@@ -905,9 +925,10 @@ console.log('\n=== 26) multi-repo status, safe mutations and relation JSON ===')
   const hit = '**`src/math.ts`**\n1\texport function multiply() {}'
   const miss = 'No relevant code found for "multiply"'
   const explore = async (reply, args = {}, expected = args.path ? [args.path] : [...'abcdefgh']) => {
-    const { tools, commands } = simulatedPlugin(undefined, reply)
+    const member = target => relative(exec.agent.session.header.cwd, target).replaceAll('\\', '/')
+    const { tools, commands } = simulatedPlugin(undefined, target => reply(member(target)))
     const text = await tools.find(t => t.name === 'codegraph_explore').execute({ query: 'multiply', ...args }, exec)
-    assert.deepEqual(commands.map(c => basename(c.target)), expected)
+    assert.deepEqual(commands.map(c => member(c.target)), expected, args.query)
     return text
   }
 
@@ -945,9 +966,10 @@ console.log('\n=== 26) multi-repo status, safe mutations and relation JSON ===')
   assert.doesNotMatch(focused, /预算省略|无匹配/)
   ok('named members run first and successful targeting identifies skipped members')
 
-  for (const result of [miss, null, 'x'.repeat(180000)]) {
+  for (const [result, diagnostic] of [[miss, /无匹配: h/], [null, /查询失败: h/], ['x'.repeat(180000), /预算省略: h/]]) {
     const expanded = await explore(name => name === 'h' ? result : hit, named, [...'hgabcdef'])
     assert.ok(expanded.startsWith(`## g\n${hit}\n\n## a\n${hit}`))
+    assert.match(expanded, diagnostic)
     assert.doesNotMatch(expanded, /未查询/)
   }
   ok('a named miss, failure or omitted excerpt expands to other indexed members')
@@ -955,10 +977,47 @@ console.log('\n=== 26) multi-repo status, safe mutations and relation JSON ===')
   mkdirSync(join(root, 'group'))
   symlinkSync(join(fixture.path, 'h'), join(root, 'group', 'svc.v2'), 'junction')
   for (const query of ['group\\svc.v2/src/math.ts', '仓库svc.v2的调用']) {
-    const grouped = await explore(() => hit, { query }, ['svc.v2'])
+    const grouped = await explore(() => hit, { query }, ['group/svc.v2'])
     assert.ok(grouped.startsWith(`## group/svc.v2\n${hit}`))
   }
   ok('grouped links match both the full path and the leaf alias')
+
+  const pair = (workspace, first, second) => {
+    const cwd = join(fixture.path, workspace)
+    exec.agent.session.header.cwd = cwd
+    for (const [alias, repo] of [[first, 'a'], [second, 'b']]) {
+      const link = join(cwd, alias)
+      mkdirSync(dirname(link), { recursive: true })
+      symlinkSync(join(fixture.path, repo), link, 'junction')
+    }
+  }
+  const definition = '**`src/price.ts`**\n1\texport function priceRoute() {}'
+  const caller = '**`src/order.ts`**\n7\treturn priceRoute()'
+  const route = name => name === 'a' || name === 'web/api' ? definition : caller
+
+  pair('workspace-articles', 'a', 'b')
+  const onlyA = await explore(route, { query: '只看 a 仓的 priceRoute 定义' }, ['a'])
+  assert.ok(onlyA.startsWith(`## a\n${definition}`))
+  assert.match(onlyA, /未查询: b/)
+  const shared = await explore(route, { query: 'Who calls a shared priceRoute?' }, ['a', 'b'])
+  assert.ok(shared.includes(`## b\n${caller}`))
+  assert.doesNotMatch(shared, /未查询/)
+  ok('an English article does not restrict a caller search to the member named a')
+
+  pair('workspace-api', 'web/api', 'mobile/api')
+  const web = await explore(route, { query: 'Who calls priceRoute in web/api?' }, ['web/api'])
+  assert.ok(web.startsWith(`## web/api\n${definition}`))
+  assert.match(web, /未查询: mobile\/api/)
+  const both = await explore(route, { query: 'Who calls priceRoute in api?' }, ['mobile/api', 'web/api'])
+  assert.ok(both.includes(`## mobile/api\n${caller}\n\n## web/api\n${definition}`))
+  ok('full member paths disambiguate duplicate leaf aliases, bare names keep both matches')
+
+  const across = { query: '跨仓找出 priceRoute 的所有调用方，包括 web/api' }
+  assert.equal(await explore(route, { ...across, path: 'mobile/api' }), caller)
+  const allCallers = await explore(route, across, ['web/api', 'mobile/api'])
+  assert.ok(allCallers.includes(`## web/api\n${definition}\n\n## mobile/api\n${caller}`))
+  assert.doesNotMatch(allCallers, /未查询/)
+  ok('a cross-repository example sets priority, not scope; explicit path still limits scope')
 }
 
 console.log('\n=== 27) oversized single-repo query returns valid JSON with truncation marker ===')

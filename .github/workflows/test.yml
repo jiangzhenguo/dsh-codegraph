@@ -29,6 +29,18 @@ jobs:
           # modern LTS keeps the harness itself out of the compatibility story.
           node-version: 24
 
+      - name: Verify required files in the npm package
+        if: strategy.job-index == 0
+        shell: bash
+        run: |
+          npm pack --dry-run --json | node -e '
+            const [pkg] = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+            const files = new Set(pkg.files.map(file => file.path))
+            for (const path of ["package.json", "cordis.patch.yml", "lib/index.js", "lib/output.js", "README.md", "LICENSE"]) {
+              if (!files.has(path)) throw new Error(`Missing from npm package: ${path}`)
+            }
+          '
+
       # The plugin wraps the real `codegraph` CLI; install it so the harness
       # exercises the actual binary on PATH.
       #

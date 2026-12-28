@@ -1,10 +1,8 @@
 import { mkdirSync, symlinkSync } from 'node:fs'
-import { join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { apply } from '../../lib/index.js'
 import { testWorkspace } from '../cli.mjs'
-import { makeAgent, mount, prepare, summarize } from './run.mjs'
+import { makeAgent, mount, pluginVersions, prepare, summarize } from './run.mjs'
 import { evidenceFiles } from './samples.mjs'
 
 // All eight indexes expose the same symbol, relative path and line. Only the member disambiguates them.
@@ -37,15 +35,8 @@ export async function ranking({ baseline, rounds = 2 } = {}) {
   for (const [i, name] of members.entries()) {
     symlinkSync(join(root, name), join(root, 'reordered', aliases.reordered[i]), process.platform === 'win32' ? 'junction' : 'dir')
   }
-  const plugins = []
-  if (baseline) {
-    const previous = await import(pathToFileURL(resolve(baseline)))
-    if (typeof previous.apply !== 'function') throw new Error('Baseline must export apply()')
-    plugins.push(['baseline', previous.apply])
-  }
-  plugins.push(['candidate', apply])
   const rows = [], summary = []
-  for (const [version, install] of plugins) {
+  for (const [version, install] of await pluginVersions(baseline)) {
     for (const mode of ['manual', 'prefetch']) {
       const auto = mode === 'prefetch'
       const query = mount(auto ? 'core-on' : 'core-off', install)

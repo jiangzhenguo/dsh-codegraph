@@ -18,13 +18,14 @@ jobs:
           - '0.1.5-rc.3'
           - '0.2.0-rc.2'
           - '0.3.0-rc.1'
+          - '0.4.0-rc.1'
     name: dsh ${{ matrix.dsh }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          # DSH 0.3.x requires Node 24.22.3+; running the whole matrix on one
+          # DSH 0.4.x requires Node 24.22.3+; running the whole matrix on one
           # modern LTS keeps the harness itself out of the compatibility story.
           node-version: 24
 
@@ -75,7 +76,7 @@ jobs:
           npm install --no-save \
             @deepseek-ai/dsh-tools@${{ matrix.dsh }} \
             @deepseek-ai/dsh-llm@${{ matrix.dsh }} \
-            @deepseek-ai/schemastery@3.20.0
+            @deepseek-ai/schemastery@${{ matrix.dsh == '0.4.0-rc.1' && '3.21.0' || '3.20.0' }}
 
       - name: Report the DSH version under test
         run: |
@@ -84,3 +85,9 @@ jobs:
 
       - name: Run plugin test harness
         run: node test/run-plugin-test.mjs
+
+      - name: Run focused output and frontload tests
+        run: node --test test/output.test.mjs test/frontload.test.mjs
+
+      - name: Replay synthetic questions offline (real CLI, no model required)
+        run: node --test test/replay/*.test.mjs

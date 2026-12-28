@@ -9,153 +9,25 @@
 // DSH version the harness installs is the version whose argument validation,
 // Config schema, and message factory the plugin is exercised against. That is
 // what makes this suite a cross-version gate — see section 0 below.
-import { spawn } from 'node:child_process'
-import { execFileSync, spawnSync } from 'node:child_process'
+import assert from 'node:assert/strict'
+import { runProc, subprocessService, testWorkspace } from './cli.mjs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { existsSync, readFileSync, realpathSync, mkdirSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { existsSync, readFileSync, realpathSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import semver from 'semver'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 // --- locate the installed plugin -----------------------------------------
 const profileNodeModules = process.env.CG_PROFILE_NM
 const pluginRoot = profileNodeModules
-  ? join(profileNodeModules, 'dsh-codegraph')
-  : join(__dirname, '..') // fall back to the working checkout
+  ? resolve(profileNodeModules, existsSync(join(profileNodeModules, '@jiangzhenguo/dsh-codegraph'))
+    ? '@jiangzhenguo/dsh-codegraph' : 'dsh-codegraph')
+  : join(__dirname, '..')
 // pathToFileURL, not a bare path: on Windows `pluginRoot` is an absolute
 // `D:\…` path and the ESM loader rejects it (ERR_UNSUPPORTED_ESM_URL_SCHEME).
 const plugin = await import(pathToFileURL(join(pluginRoot, 'lib/index.js')).href)
-
-// --- tiny real subprocess executor (minimal child_process wrapper) --------
-function runProc(argv, cwd) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(argv[0], argv.slice(1), {
-      cwd: cwd || '/',
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
-    let out = ''
-    let err = ''
-    child.stdout.on('data', (d) => (out += d.toString()))
-    child.stderr.on('data', (d) => (err += d.toString()))
-    child.on('error', reject)
-    child.on('close', (code) => resolve({ exitCode: code, stdout: out, stderr: err }))
-  })
-}
-
-// Scripts resolveExecutable had to fall back to running under the current
-// Node (a `#!/usr/bin/env node` launcher that Node cannot exec directly).
-// Keyed by resolved script path -> the original command name.
-const shimScripts = new Map()
-
-// Locate an executable the way a POSIX `which` would, cross-platform.
-// On Windows `which` (when present at all) is Git bash's and returns a
-// `/c/...` path that Node cannot even stat, while the real lookup is `where.exe`
-// and the hits are `.CMD` shims Node refuses to spawn without a shell. So:
-// enumerate, and for a shim resolve the JS entry it delegates to.
-function locateCandidates(name) {
-  if (process.platform !== 'win32') {
-    try {
-      return [execFileSync('which', [name]).toString().trim()]
-    } catch {
-      return []
-    }
-  }
-  let found = []
-  try {
-    found = execFileSync('where.exe', [name]).toString().split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-  } catch { /* not on PATH */ }
-  return found
-}
-
-// Extract the JS entry a pnpm/npm `.CMD` shim delegates to, e.g.
-// node "%~dp0\..\global\v11\<hash>\node_modules\@colbymchenry\codegraph\npm-shim.js"
-function winShimScript(cmdPath) {
-  let text
-  try {
-    text = readFileSync(cmdPath, 'utf8')
-  } catch {
-    return undefined
-  }
-  const m = /"([^"]*\.js)"/.exec(text)
-  if (!m) return undefined
-  const abs = resolve(dirname(cmdPath), m[1].replace(/%~dp0\\?/, ''))
-  return existsSync(abs) ? abs : undefined
-}
-
-const subprocessService = {
-  async resolveExecutable(name) {
-    // Resolve the way the REAL subprocess service does: hand back something
-    // Node can actually spawn.
-    //
-    // `which` alone is not enough. npm global bins are symlinks into the
-    // package (or, for shim packages, a `#!/usr/bin/env node` launcher), and a
-    // shell happily runs those while `spawn()` needs a real executable file at
-    // the resolved path. On CI `which codegraph` returned a path that
-    // `codegraph --version` ran fine from bash yet `spawn()` rejected with
-    // ENOENT — 14 tests failed on an environment quirk that had nothing to do
-    // with the plugin. So: locate it, then prove Node can spawn it, and fall
-    // back to running the JS entry through the current Node when it cannot.
-    const candidates = locateCandidates(name)
-
-    // Fallback: a global bin directory that is not the running Node's.
-    const nodeDir = dirname(process.execPath)
-    candidates.push(join(nodeDir, name))
-
-    for (const candidate of candidates) {
-      if (!candidate || !existsSync(candidate)) continue
-      try {
-        // Proven spawnable only if a bare spawn of it does not error.
-        const probe = spawnSync(candidate, ['--version'], { stdio: 'ignore', timeout: 30000 })
-        if (!probe.error && probe.status === 0) return candidate
-      } catch { /* try the next candidate */ }
-    }
-
-    // Last resort: resolve the shim's JS file and run it with the current Node.
-    // The returned value is a path the plugin execs directly, so recover the
-    // script path here and let spawn() prepend the interpreter.
-    for (const candidate of candidates) {
-      if (!candidate || !existsSync(candidate)) continue
-      const script = winShimScript(candidate)
-      if (script !== undefined) {
-        shimScripts.set(script, name)
-        return script
-      }
-    }
-    // POSIX shims are plain files: realpath them and let spawn() add Node.
-    try {
-      const which = execFileSync('which', [name]).toString().trim()
-      const real = realpathSync(which)
-      if (existsSync(real)) {
-        shimScripts.set(real, name)
-        return real
-      }
-    } catch { /* fall through to the error */ }
-    throw new Error(`not found: ${name}`)
-  },
-  spawn({ argv, cwd, stdio }) {
-    // stdio caps are ignored here; real service collects streams
-    const collected = {
-      stdout: { readFrom: () => undefined },
-      stderr: { readFrom: () => undefined }
-    }
-    // If resolveExecutable fell back to a `#!/usr/bin/env node` script that
-    // Node cannot exec directly, run it under the current Node instead.
-    let spawnArgv = argv
-    const script = argv[0] && shimScripts.get(argv[0])
-    if (script !== undefined) spawnArgv = [process.execPath, argv[0], ...argv.slice(1)]
-    // We bypass the stream-collection abstraction and run directly for the test.
-    const p = runProc(spawnArgv, cwd)
-    return {
-      collected,
-      done: p.then((r) => {
-        collected.stdout.readFrom = () => ({ text: r.stdout })
-        collected.stderr.readFrom = () => ({ text: r.stderr })
-        return { exitCode: r.exitCode }
-      })
-    }
-  }
-}
 
 const shellService = {
   resolve({ command, workdir }) {
@@ -196,7 +68,8 @@ const ctx = {
 }
 
 // --- apply the plugin ------------------------------------------------------
-const sessionCwd = '/tmp/cg-test-proj' // tools default to this via exec.agent
+const fixture = { path: testWorkspace() }
+const sessionCwd = join(fixture.path, 'cg-test-proj')
 
 // The fixture project MUST exist on disk before any tool runs.
 //
@@ -302,107 +175,38 @@ const call = async (name, args) => {
 
 console.log('\n=== 0) installed DSH version + compatibility gate ===')
 {
-  // The harness resolves the plugin's real peers from node_modules. Report the
-  // versions actually under test so a cross-version run is self-describing.
-  // Resolution order mirrors Node's own: the plugin's sibling node_modules
-  // first (a profile install / CG_PROFILE_NM staging dir), then the plugin
-  // root itself. Do NOT fall back to the repo's own node_modules after that —
-  // a stale local link would report a version the plugin never sees.
-  const readVersion = (pkg) => {
-    const candidates = [
-      join(pluginRoot, '..', pkg, 'package.json'), // sibling of the plugin dir
-      join(pluginRoot, 'node_modules', pkg, 'package.json'), // plugin-local
-      join(__dirname, '..', 'node_modules', pkg, 'package.json') // bare checkout
-    ]
-    for (const candidate of candidates) {
-      try {
-        if (existsSync(candidate)) return JSON.parse(readFileSync(candidate, 'utf8')).version
-      } catch { /* try the next candidate */ }
-    }
-    return undefined
-  }
-  const toolsVersion = readVersion('@deepseek-ai/dsh-tools')
-  const llmVersion = readVersion('@deepseek-ai/dsh-llm')
-  console.log(`   @deepseek-ai/dsh-tools: ${toolsVersion ?? '(unresolved)'}`)
-  console.log(`   @deepseek-ai/dsh-llm:   ${llmVersion ?? '(unresolved)'}`)
-  // Independently confirm what the PLUGIN itself resolves, so the printed
-  // version cannot drift from the runtime the assertions below exercise.
-  // createRequire seeded with the plugin's own entry file reproduces Node's
-  // real resolution for that module (sibling node_modules, then upward).
-  try {
-    const pluginRequire = createRequire(join(pluginRoot, 'lib/index.js'))
-    const resolvedManifest = pluginRequire.resolve('@deepseek-ai/dsh-tools/package.json')
-    const resolvedVersion = JSON.parse(readFileSync(resolvedManifest, 'utf8')).version
-    if (resolvedVersion === toolsVersion) ok(`plugin resolves dsh-tools ${resolvedVersion} (real peer, not a stub)`)
-    else bad('version probe disagrees with the plugin\'s own resolution', `probe=${toolsVersion} resolved=${resolvedVersion}`)
-  } catch (e) {
-    bad('cannot resolve @deepseek-ai/dsh-tools from the plugin — peers are not installed', null, e.message)
-  }
+  const pluginRequire = createRequire(realpathSync(join(pluginRoot, 'lib/index.js')))
+  const toolsVersion = pluginRequire('@deepseek-ai/dsh-tools/package.json').version
+  const llmVersion = pluginRequire('@deepseek-ai/dsh-llm/package.json').version
+  if (toolsVersion === llmVersion) ok(`plugin resolves dsh-tools and dsh-llm ${toolsVersion}`)
+  else bad('plugin resolves mismatched peers', `tools=${toolsVersion}, llm=${llmVersion}`)
 
-  // DSH gates installation on the package's compatibility declaration: since
-  // 0.2.1-alpha.3 a declared `engines.dsh` decides alone, and only an absent
-  // `engines.dsh` falls back to every `@deepseek-ai/dsh*` peer range. Both are
-  // checked here, with semver's includePrerelease semantics in mind: a
-  // `<0.3.0-0` ceiling excludes the whole 0.3.x prerelease line and
-  // hard-fails `dsh plugin add` with `incompatible-version`, which is the
-  // exact regression this suite exists to prevent.
-  let manifest
-  try {
-    manifest = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'))
-  } catch {
-    manifest = undefined
+  // Newer DSH checks engines.dsh, older hosts check the peers. Match DSH's
+  // prerelease semantics, including the lower bound within the 0.4 line.
+  const manifest = JSON.parse(readFileSync(join(pluginRoot, 'package.json'), 'utf8'))
+  const declaredRanges = [
+    ['engines.dsh', manifest.engines.dsh],
+    ...Object.entries(manifest.peerDependencies).filter(([n]) => n === '@deepseek-ai/dsh' || n.startsWith('@deepseek-ai/dsh-'))
+  ]
+  for (const peer of ['@deepseek-ai/dsh-tools', '@deepseek-ai/dsh-llm']) {
+    if (semver.satisfies('0.4.0-rc.1', manifest.peerDependencies[peer])) ok(`npm accepts ${peer}@0.4.0-rc.1`)
+    else bad(`npm rejects ${peer}@0.4.0-rc.1`)
   }
-  const peers = manifest?.peerDependencies ?? {}
-  const dshPeers = Object.entries(peers).filter(([n]) => n === '@deepseek-ai/dsh' || n.startsWith('@deepseek-ai/dsh-'))
-  if (dshPeers.length > 0) ok(`manifest declares ${dshPeers.length} @deepseek-ai/dsh* peer range(s)`)
-  else bad('manifest declares no @deepseek-ai/dsh* peerDependencies')
-
-  // 0.2.1-alpha.3+ prefers engines.dsh and ignores the peers once it exists,
-  // so a missing or too-narrow engines.dsh is enough to lock the plugin out of
-  // a release the peers would have admitted. When declared, it must cover
-  // every line the peers cover.
-  const enginesDsh = manifest?.engines?.dsh
-  const declaredRanges = []
-  if (typeof enginesDsh === 'string' && enginesDsh.length > 0) {
-    declaredRanges.push(["engines.dsh", enginesDsh])
-    ok(`manifest declares engines.dsh ${enginesDsh}`)
-  } else if (enginesDsh === undefined) {
-    ok('manifest declares no engines.dsh (peer ranges decide on every host)')
-  } else {
-    bad('engines.dsh must be a non-empty string when declared', JSON.stringify(enginesDsh))
-  }
-  declaredRanges.push(...dshPeers)
-
-  // Every runtime line the plugin claims must survive every declared range.
-  // Evaluate the ranges as plain SemVer comparisons so this check needs no
-  // semver dependency.
-  const parse = (v) => {
-    const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(v))
-    return m ? { major: +m[1], minor: +m[2], patch: +m[3], pre: m[4] } : undefined
-  }
-  // Compare only the numeric bound that each range clause carries; that is
-  // enough to catch a ceiling that excludes a whole minor line.
-  const upperBoundExcludes = (range, target) => {
-    const t = parse(target)
-    return range.split('||').every((clause) => {
-      const upper = /<\s*(\d+)\.(\d+)\.(\d+)/.exec(clause)
-      if (!upper) return false // unbounded clause: cannot exclude
-      const u = { major: +upper[1], minor: +upper[2], patch: +upper[3] }
-      if (t.major !== u.major) return t.major >= u.major
-      if (t.minor !== u.minor) return t.minor >= u.minor
-      return t.patch >= u.patch
-    })
-  }
-  for (const version of ['0.1.5-rc.3', '0.2.0', '0.2.0-rc.2', '0.2.5', '0.3.0-rc.1', '0.3.0']) {
-    const blocked = declaredRanges.filter(([, range]) => upperBoundExcludes(range, version)).map(([n]) => n)
+  const accepts = (range, version) => semver.satisfies(version, range, { includePrerelease: true })
+  for (const version of new Set(['0.1.5-rc.3', '0.2.0', '0.2.0-rc.2', '0.2.5', '0.3.0-rc.1', '0.3.0', '0.4.0-rc.1', '0.4.0', toolsVersion])) {
+    const blocked = declaredRanges.filter(([, range]) => !accepts(range, version)).map(([n]) => n)
     if (blocked.length === 0) ok(`declared ranges admit DSH ${version} (install gate passes)`)
     else bad(`declared ranges REJECT DSH ${version} — \`dsh plugin add\` would hard-fail the install`, blocked.join(', '))
+  }
+  for (const version of ['0.4.0-alpha.3', '0.5.0-alpha.1', '0.5.0']) {
+    if (declaredRanges.some(([, range]) => accepts(range, version))) bad(`unexpected support for DSH ${version}`)
+    else ok(`declared ranges exclude DSH ${version}`)
   }
 }
 
 console.log('\n=== 1) plugin.apply mounts (surface: full — exercises every tool) ===')
 try {
-  plugin.apply(ctx, { surface: 'full' })
+  plugin.apply(ctx, { surface: 'full', frontload: true })
   ok('apply(ctx) did not throw')
 } catch (e) {
   bad('apply(ctx) threw', null, e.message)
@@ -427,6 +231,13 @@ console.log('\n=== 1b) default surface is "core": only status/init/sync/explore 
   } else {
     bad('core surface should register exactly 4 tools', `got [${coreNames.join(', ')}]`)
   }
+  const mentioned = new Set([
+    ...coreSections.flatMap((s) => [...String(s.text || '').matchAll(/codegraph_[a-z]+/g)].map((m) => m[0])),
+    ...coreTools.flatMap((t) => [...String(t.description || '').matchAll(/codegraph_[a-z]+/g)].map((m) => m[0]))
+  ])
+  const unknown = [...mentioned].filter((name) => !coreNames.includes(name))
+  if (unknown.length === 0) ok('core guidance and descriptions mention only registered tools')
+  else bad('core guidance/descriptions mention unregistered tools', unknown.join(', '))
   if (coreSections.find((s) => s.name === 'tool:codegraph')) ok('core surface still injects the prompt guidance')
   else bad('core surface must still inject tool:codegraph section')
 }
@@ -616,7 +427,7 @@ try {
 
 console.log('\n=== 13) path arg override (point at test project explicitly) ===')
 try {
-  const s = String(await call('codegraph_status', { path: '/tmp/cg-test-proj' }))
+  const s = String(await call('codegraph_status', { path: sessionCwd }))
   console.log('   status(path):', s.slice(0, 200))
   ok('codegraph_status with explicit path')
 } catch (e) {
@@ -655,16 +466,15 @@ try {
 console.log('\n=== 13c) relative path with NO session cwd (guarded resolve, no TypeError) ===')
 // `resolve(undefined, p)` throws a TypeError, so the guarded branch in
 // lib/index.js must fall back to resolving against the host cwd. That path is
-// supported today — do not regress it into a crash. Address the harness's own
-// cwd so the fallback is observable and the directory exists there.
+// Use an indexed fixture: status on an unindexed host cwd can report its parent instead.
 try {
   const t = registeredTools.find((x) => x.name === 'codegraph_status')
-  const s = String(await t.execute({ path: '.' }, {
+  const s = String(await t.execute({ path: relative(process.cwd(), sessionCwd) }, {
     agent: { session: { header: {} } },
     signal: new AbortController().signal
   }))
   const parsed = JSON.parse(s)
-  if (isAbsolute(parsed.projectPath) && resolve(parsed.projectPath) === resolve('.')) {
+  if (isAbsolute(parsed.projectPath) && resolve(parsed.projectPath) === resolve(sessionCwd)) {
     ok('no session cwd → relative path resolves against the host cwd', parsed.projectPath)
   } else {
     bad('relative path without session cwd resolved unexpectedly', `got ${parsed.projectPath}`)
@@ -735,7 +545,7 @@ for (const t of ['codegraph_index', 'codegraph_uninit']) {
 
 // --- front-load (prompt-hook) tests ---------------------------------------
 // The plugin registered an 'agent/inbox/inserted' listener on the main ctx
-// (frontload defaults to true). Drive it with fake agents and observe what
+// (frontload explicitly enabled). Drive it with fake agents and observe what
 // gets steered into the turn.
 
 const frontloadHandlers = listeners.filter((l) => l.event === 'agent/inbox/inserted')
@@ -765,13 +575,17 @@ async function waitForSteer(steered, ms) {
   return false
 }
 
-console.log('\n=== 18) frontload listener registered (frontload defaults to true) ===')
+console.log('\n=== 18) frontload listener registered when explicitly enabled ===')
 if (frontloadHandlers.length === 1) ok('one agent/inbox/inserted listener registered')
 else bad('expected exactly 1 frontload listener', `got ${frontloadHandlers.length}`)
 
 console.log('\n=== 19) frontload: structural zh prompt on indexed project → steered context ===')
+let frontloadedAgent
+let frontloadedMessages
 {
   const { agent, message, steered } = makeAgent(sessionCwd, 'multiply 的调用流程是怎样的？谁会调用它？', 'fl-1')
+  frontloadedAgent = agent
+  frontloadedMessages = steered
   for (const h of frontloadHandlers) h.handler({ agent, message })
   const fired = await waitForSteer(steered, 30000)
   if (!fired) {
@@ -803,11 +617,27 @@ console.log('\n=== 19) frontload: structural zh prompt on indexed project → st
 
 console.log('\n=== 19b) frontload: same prompt re-sent (GUI retry / step re-park) → deduped, no 2nd injection ===')
 {
-  const { agent, message, steered } = makeAgent(sessionCwd, 'multiply 的调用流程是怎样的？谁会调用它？', 'fl-1b')
-  for (const h of frontloadHandlers) h.handler({ agent, message })
-  const fired = await waitForSteer(steered, 8000)
-  if (!fired) ok('identical prompt within 10min is deduped (no duplicate <codegraph_context>)')
-  else bad('re-sent prompt should not front-load a duplicate', steered[0].content[0].text.slice(0, 80))
+  const { message } = makeAgent(sessionCwd, 'multiply 的调用流程是怎样的？谁会调用它？', 'fl-1b')
+  const before = frontloadedMessages.length
+  frontloadedAgent.inbox.nextTurn = [message]
+  for (const h of frontloadHandlers) h.handler({ agent: frontloadedAgent, message })
+  await new Promise((resolve) => setImmediate(resolve))
+  if (frontloadedMessages.length === before) ok('identical prompt within 10min is deduped (no duplicate <codegraph_context>)')
+  else bad('re-sent prompt should not front-load a duplicate')
+}
+
+console.log('\n=== 19c) frontload: repeat after a real index sync ===')
+{
+  const path = join(sessionCwd, 'src/math.ts')
+  writeFileSync(path, readFileSync(path, 'utf8').replace('return a * b', 'const product = a * b\n  return product'))
+  await call('codegraph_sync', {})
+  frontloadedMessages.length = 0
+  const message = { ...frontloadedAgent.inbox.nextTurn[0], id: 'fl-1c' }
+  frontloadedAgent.inbox.nextTurn = [message]
+  for (const h of frontloadHandlers) h.handler({ agent: frontloadedAgent, message })
+  if (await waitForSteer(frontloadedMessages, 30000) && frontloadedMessages[0].content[0].text.includes('const product')) {
+    ok('identical prompt sees the newly synchronized source')
+  } else bad('frontload should refresh evidence after sync')
 }
 
 console.log('\n=== 20) frontload: non-structural prompt → silent no-op ===')
@@ -821,7 +651,7 @@ console.log('\n=== 20) frontload: non-structural prompt → silent no-op ===')
 
 console.log('\n=== 21) frontload: unindexed project → silent no-op ===')
 {
-  const { agent, message, steered } = makeAgent('/tmp', 'multiply 的调用流程是怎样的？', 'fl-3')
+  const { agent, message, steered } = makeAgent(fixture.path, 'multiply 的调用流程是怎样的？', 'fl-3')
   for (const h of frontloadHandlers) h.handler({ agent, message })
   const fired = await waitForSteer(steered, 8000)
   if (!fired) ok('no injection when no .codegraph/ index is reachable')
@@ -850,6 +680,9 @@ console.log('\n=== 23) config: frontload:false registers no listener ===')
     on(event, handler) { listeners3.push({ event, handler }); return () => {} },
     get(n) { return n === 'subprocess' ? subprocessService : n === 'shell' ? shellService : undefined }
   }
+  plugin.apply(ctx3)
+  assert.equal(listeners3.some(l => l.event === 'agent/inbox/inserted'), false)
+  ok('default Core does not start automatic queries')
   plugin.apply(ctx3, { frontload: false })
   if (!listeners3.some((l) => l.event === 'agent/inbox/inserted')) ok('frontload:false skips the inbox listener')
   else bad('frontload:false must NOT register the inbox listener')
@@ -882,6 +715,272 @@ console.log('\n=== 24) no executor mounted: apply must NOT throw (lazy resolutio
       else bad('execute threw an unexpected error', null, e.message)
     }
   }
+}
+
+console.log('\n=== 25) DSH 0.4: active directory, shell execution and context injection ===')
+{
+  const tools = []
+  const requests = []
+  let onPrompt
+  const shell = {
+    program: { dialect: 'pwsh' },
+    resolve(request) { return request },
+    async execute(spec) {
+      requests.push(spec)
+      return { async result() { return { exitCode: 0, stdout: { text: 'multiply' } } } }
+    }
+  }
+  const workingDirectory = { get: session => session.current, host: session => session.host }
+  plugin.apply({
+    tools: { register(tool) { tools.push(tool) } },
+    on(event, handler) { if (event === 'agent/inbox/inserted') onPrompt = handler },
+    get(name) { return { shell, workingDirectory }[name] }
+  }, { guideSearch: false, frontload: true })
+  const { agent, message, steered } = makeAgent(fixture.path, 'Who calls multiply?', 'current')
+  agent.session.current = sessionCwd
+  const exec = { agent, signal: new AbortController().signal }
+  const explore = tools.find(t => t.name === 'codegraph_explore')
+  assert.equal(await explore.execute({ query: "user's flow", path: REL_PROJECT }, exec), 'multiply')
+  assert.equal(requests[0].workdir, relProjectDir)
+  assert.ok(requests[0].command.endsWith("'user''s flow'"))
+  assert.equal(requests[0].signal, exec.signal)
+  ok('shell.execute uses result(), the active session directory and PowerShell quoting')
+
+  const injected = []
+  agent.inject = m => injected.push(m)
+  onPrompt({ agent, message })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(requests[1].workdir, sessionCwd)
+  assert.equal(injected[0].source.kind, 'plugin:dsh-codegraph')
+  assert.equal(steered.length, 0)
+  ok('frontload uses inject without waking a new turn')
+
+  agent.session.host = { id: 'remote', cwd: '/remote' }
+  await assert.rejects(explore.execute({ query: 'multiply' }, exec), /local execution host/)
+  assert.equal(requests.length, 2)
+  ok('a remote session cannot query the local checkout')
+
+  delete agent.session.host
+  delete shell.execute
+  delete shell.program
+  shell.run = async () => ({ exitCode: 0, stdout: { text: 'legacy' } })
+  assert.equal(await explore.execute({ query: 'multiply' }, exec), 'legacy')
+  ok('legacy shell.run still works')
+}
+
+console.log('\n=== 26) multi-repo status, safe mutations and relation JSON ===')
+{
+  // Keep the real fixture indexes intact. All commands below use a simulated
+  // subprocess, so even an explicit uninit can only be observed, never delete.
+  const unindexedA = join(fixture.path, 'cg-unindexed-a')
+  const unindexedB = join(fixture.path, 'cg-unindexed-b')
+  mkdirSync(join(unindexedA, 'src'), { recursive: true })
+  mkdirSync(join(unindexedB, 'src'), { recursive: true })
+  const memberSets = {
+    zero: [
+      ['unindexed-a', unindexedA],
+      ['unindexed-b', unindexedB]
+    ],
+    partial: [
+      ['indexed', sessionCwd],
+      ['unindexed', unindexedA]
+    ],
+    all: [
+      ['indexed-a', sessionCwd],
+      ['indexed-b', relProjectDir]
+    ]
+  }
+  const workspaces = {}
+  for (const [state, members] of Object.entries(memberSets)) {
+    const root = join(fixture.path, `workspace-${state}`)
+    mkdirSync(root, { recursive: true })
+    for (const [name, target] of members) {
+      const link = join(root, name)
+      if (!existsSync(link)) symlinkSync(target, link, 'junction')
+    }
+    workspaces[state] = { root, members }
+  }
+
+  function simulatedPlugin(failPath, explore) {
+    const tools = []
+    const commands = []
+    const sub = {
+      async resolveExecutable() { return 'codegraph' },
+      spawn({ argv }) {
+        const command = argv[1]
+        const pathFlag = argv.indexOf('--path')
+        const target = pathFlag >= 0 ? argv[pathFlag + 1] : argv[argv.length - 1]
+        commands.push({ command, target, argv: [...argv] })
+        const result = command === 'explore' ? explore(basename(target)) : undefined
+        const failed = result === null || (failPath !== undefined && realpathSync(target) === realpathSync(failPath))
+        const text = result ?? (failed
+          ? ''
+          : command === 'status'
+            ? JSON.stringify({ initialized: existsSync(join(target, '.codegraph', 'codegraph.db')), projectPath: target })
+            : JSON.stringify({ command, target, hits: [{ name: 'multiply', filePath: 'src/math.ts', startLine: 1 }], detail: 'x'.repeat(2200) }))
+        const collected = {
+          stdout: { readFrom: () => ({ text }) },
+          stderr: { readFrom: () => ({ text: failed ? 'simulated member failure' : '' }) }
+        }
+        return { collected, done: Promise.resolve({ exitCode: failed ? 1 : 0 }) }
+      }
+    }
+    plugin.apply({
+      tools: { register(tool) { tools.push(tool) } },
+      get(name) { return name === 'subprocess' ? sub : undefined }
+    }, { guideSearch: false, frontload: false, surface: 'full' })
+    return { tools, commands }
+  }
+
+  for (const [state, { root, members }] of Object.entries(workspaces)) {
+    const { tools, commands } = simulatedPlugin()
+    const exec = makeExec()
+    exec.agent.session.header.cwd = root
+    const status = JSON.parse(await tools.find((t) => t.name === 'codegraph_status').execute({}, exec))
+    assert.equal(status.mode, 'multi-repo')
+    assert.equal(status.projects.length, members.length)
+    assert.deepEqual(status.projects.map((p) => p.status.initialized), members.map(([, target]) => existsSync(join(target, '.codegraph', 'codegraph.db'))))
+    ok(`multi-repo ${state} status reports every member and initialized flag`)
+
+    for (const name of ['codegraph_init', 'codegraph_index', 'codegraph_sync']) {
+      const before = commands.length
+      await assert.rejects(tools.find((t) => t.name === name).execute({}, exec), /explicit|member|single|multi/i)
+      assert.equal(commands.length, before)
+    }
+    await assert.rejects(tools.find((t) => t.name === 'codegraph_uninit').execute({ confirm: true }, exec), /explicit|member|single|multi/i)
+    await assert.rejects(tools.find((t) => t.name === 'codegraph_uninit').execute({ path: members[0][1] }, exec), /confirm/i)
+    ok(`multi-repo ${state} rejects implicit mutations and unconfirmed cleanup without starting CLI`)
+  }
+
+  const explicit = simulatedPlugin()
+  const explicitExec = makeExec()
+  explicitExec.agent.session.header.cwd = workspaces.partial.root
+  const beforeExplicit = explicit.commands.length
+  await explicit.tools.find((t) => t.name === 'codegraph_index').execute({ path: workspaces.partial.members[0][1] }, explicitExec)
+  assert.equal(explicit.commands.length, beforeExplicit + 1)
+  assert.equal(resolve(explicit.commands.at(-1).target), resolve(workspaces.partial.members[0][1]))
+  const beforeCleanup = explicit.commands.length
+  const indexedDb = join(workspaces.partial.members[0][1], '.codegraph', 'codegraph.db')
+  const hadIndexBeforeCleanup = existsSync(indexedDb)
+  await explicit.tools.find((t) => t.name === 'codegraph_uninit').execute({ path: workspaces.partial.members[0][1], confirm: true }, explicitExec)
+  assert.equal(explicit.commands.length, beforeCleanup + 1)
+  assert.equal(explicit.commands.at(-1).command, 'uninit')
+  assert.equal(existsSync(indexedDb), hadIndexBeforeCleanup)
+  ok('explicit path scopes one mutation and confirmed cleanup is simulated without deleting the index')
+
+  const partial = simulatedPlugin(workspaces.all.members[1][1])
+  const partialExec = makeExec()
+  partialExec.agent.session.header.cwd = workspaces.all.root
+  const partialResult = JSON.parse(await partial.tools.find((t) => t.name === 'codegraph_callers').execute({ symbol: 'multiply' }, partialExec))
+  assert.equal(partialResult.results.length, 2)
+  assert.ok(partialResult.results.some((r) => r.ok && JSON.parse(r.output).hits))
+  assert.ok(partialResult.results.some((r) => r.ok === false && /simulated member failure/.test(r.error)))
+  ok('multi-repo relation result keeps successful JSON output and localizes member failure')
+
+  const all = simulatedPlugin()
+  const allExec = makeExec()
+  allExec.agent.session.header.cwd = workspaces.all.root
+  for (const query of ['callers', 'callees', 'impact', 'affected']) {
+    const args = query === 'affected' ? { files: ['src/math.ts'] } : { symbol: 'multiply' }
+    const result = JSON.parse(await all.tools.find((t) => t.name === `codegraph_${query}`).execute(args, allExec))
+    assert.equal(result.results.length, 2)
+    for (const item of result.results) {
+      assert.ok(item.output.length > 2000)
+      assert.doesNotThrow(() => JSON.parse(item.output))
+    }
+  }
+  ok('all multi-repo relation outputs remain parseable JSON strings')
+
+  const root = join(fixture.path, 'workspace-explore')
+  mkdirSync(root)
+  for (const name of 'abcdefgh') {
+    const repo = join(fixture.path, name)
+    mkdirSync(join(repo, '.codegraph'), { recursive: true })
+    writeFileSync(join(repo, '.codegraph', 'codegraph.db'), '')
+    symlinkSync(repo, join(root, name), 'junction')
+  }
+  symlinkSync(unindexedA, join(root, 'unindexed'), 'junction')
+  const exec = makeExec()
+  exec.agent.session.header.cwd = root
+  const hit = '**`src/math.ts`**\n1\texport function multiply() {}'
+  const miss = 'No relevant code found for "multiply"'
+  const explore = async (reply, args = {}, expected = args.path ? [args.path] : [...'abcdefgh']) => {
+    const { tools, commands } = simulatedPlugin(undefined, reply)
+    const text = await tools.find(t => t.name === 'codegraph_explore').execute({ query: 'multiply', ...args }, exec)
+    assert.deepEqual(commands.map(c => basename(c.target)), expected)
+    return text
+  }
+
+  const mixed = await explore(name => name === 'b' ? null : name === 'h' ? hit : miss)
+  assert.ok(mixed.includes(`## h\n${hit}`))
+  assert.match(mixed, /查询失败: b — .*simulated member failure/)
+  assert.match(mixed, /未索引: unindexed/)
+  assert.deepEqual(mixed.match(/无匹配: (.+)/)[1].split(', ').sort(), [...'acdefg'])
+  assert.doesNotMatch(mixed, /No relevant code found|^## [a-g]$/m)
+  ok('workspace explore separates evidence from misses, member failures and unindexed repos')
+
+  const errors = await explore(() => null)
+  assert.deepEqual([...errors.matchAll(/查询失败: (\w+) — .*simulated member failure/g)].map(m => m[1]).sort(), [...'abcdefgh'])
+  assert.doesNotMatch(errors, /无匹配/)
+  const empty = await explore(name => name === 'a' ? '  \n' : miss)
+  assert.deepEqual(empty.match(/无匹配: (.+)/)[1].split(', ').sort(), [...'abcdefgh'])
+  assert.doesNotMatch(empty, /查询失败|No relevant code found|^## [a-h]$/m)
+  ok('workspace explore distinguishes all failures from whitespace and lexical misses')
+
+  const limited = await explore(name => name === 'a' ? 'x'.repeat(180000) : name === 'h' ? hit : miss)
+  assert.match(limited, /预算省略: a/)
+  assert.match(limited, /path/)
+  assert.match(limited, /未索引: unindexed/)
+  assert.ok(limited.includes(`## h\n${hit}`) && limited.length < 170000)
+  ok('workspace explore names oversized members and retains later small hits and metadata')
+
+  assert.equal(await explore(() => hit, { path: 'h', query: 'multiply in g' }), hit)
+  ok('explicit explore path targets one member without workspace formatting')
+
+  const named = { query: 'multiply in H\\src\\math.ts and g/src/math.ts' }
+  const focused = await explore(() => hit, named, ['h', 'g'])
+  assert.ok(focused.startsWith(`## h\n${hit}\n\n## g\n${hit}`))
+  assert.match(focused, /未查询: a, b, c, d, e, f/)
+  assert.match(focused, /未索引: unindexed/)
+  assert.doesNotMatch(focused, /预算省略|无匹配/)
+  ok('named members run first and successful targeting identifies skipped members')
+
+  for (const result of [miss, null, 'x'.repeat(180000)]) {
+    const expanded = await explore(name => name === 'h' ? result : hit, named, [...'hgabcdef'])
+    assert.ok(expanded.startsWith(`## g\n${hit}\n\n## a\n${hit}`))
+    assert.doesNotMatch(expanded, /未查询/)
+  }
+  ok('a named miss, failure or omitted excerpt expands to other indexed members')
+
+  mkdirSync(join(root, 'group'))
+  symlinkSync(join(fixture.path, 'h'), join(root, 'group', 'svc.v2'), 'junction')
+  for (const query of ['group\\svc.v2/src/math.ts', '仓库svc.v2的调用']) {
+    const grouped = await explore(() => hit, { query }, ['svc.v2'])
+    assert.ok(grouped.startsWith(`## group/svc.v2\n${hit}`))
+  }
+  ok('grouped links match both the full path and the leaf alias')
+}
+
+console.log('\n=== 27) oversized single-repo query returns valid JSON with truncation marker ===')
+{
+  const tools = []
+  const huge = JSON.stringify(Array.from({ length: 6000 }, (_, i) => ({ name: `symbol-${i}`, filePath: `src/${i}.ts`, signature: 'x'.repeat(80) })))
+  const sub = {
+    async resolveExecutable() { return 'codegraph' },
+    spawn({ argv }) {
+      return {
+        collected: {
+          stdout: { readFrom: () => ({ text: huge }) },
+          stderr: { readFrom: () => ({ text: '' }) }
+        },
+        done: Promise.resolve({ exitCode: 0 })
+      }
+    }
+  }
+  plugin.apply({ tools: { register(tool) { tools.push(tool) } }, get(name) { return name === 'subprocess' ? sub : undefined } }, { guideSearch: false, frontload: false, surface: 'full' })
+  const parsed = JSON.parse(await tools.find((t) => t.name === 'codegraph_query').execute({ search: 'symbol', path: sessionCwd }, makeExec()))
+  assert.ok(parsed.truncated && parsed.truncated.dropped > 0)
+  ok('oversized single-repo query stays valid JSON and reports dropped results')
 }
 
 console.log(`\n========== ${pass} passed, ${fail} failed ==========\n`)

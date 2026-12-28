@@ -1,4 +1,5 @@
 node_modules/
 .codegraph/
+.tmp/
 *.log
 .DS_Store

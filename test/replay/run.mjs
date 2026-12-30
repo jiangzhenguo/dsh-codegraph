@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, globSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { apply } from '../../lib/index.js'
 import { subprocessService, testWorkspace } from '../cli.mjs'
@@ -45,7 +46,9 @@ export async function prepare(root, sources = files, members = indexedMembers) {
     const path = join(root, member)
     await cli('init', '-y', path)
     if (!existsSync(join(path, '.codegraph/codegraph.db'))) throw new Error(`No index for ${member}`)
-    symlinkSync(path, join(root, 'workspace', member), process.platform === 'win32' ? 'junction' : 'dir')
+    const link = join(root, 'workspace', member)
+    mkdirSync(dirname(link), { recursive: true })
+    symlinkSync(path, link, process.platform === 'win32' ? 'junction' : 'dir')
   }
   return cli('--version')
 }
@@ -72,11 +75,23 @@ export function makeAgent(cwd) {
   }
 }
 
-export function mount(mode, install = apply) {
+export async function pluginVersions(baseline) {
+  const plugins = []
+  if (baseline) {
+    const previous = await import(pathToFileURL(resolve(baseline)))
+    if (typeof previous.apply !== 'function') throw new Error('Baseline must export apply()')
+    plugins.push(['baseline', previous.apply])
+  }
+  plugins.push(['candidate', apply])
+  return plugins
+}
+
+export function mount(mode, install = apply, onSpawn) {
   const tools = {}, events = {}, calls = []
   const subprocess = {
     ...subprocessService,
     spawn(spec) {
+      onSpawn?.(spec.argv)
       const proc = subprocessService.spawn(spec)
       calls.push(proc.done)
       return proc

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 
 import * as plugin from '../lib/index.js'
 
@@ -44,6 +44,7 @@ function createWorkspace(aliases = Array.from({ length: 8 }, (_, i) => `member-$
     const real = resolve(realRoot, `repo-${i}`)
     mkdirSync(real, { recursive: true })
     addIndex(real)
+    mkdirSync(dirname(join(workspace, alias)), { recursive: true })
     symlinkSync(real, join(workspace, alias), process.platform === 'win32' ? 'junction' : 'dir')
   }
   return workspace
@@ -104,6 +105,9 @@ function createHarness({ autoOutput } = {}) {
   return {
     calls,
     tools,
+    execute(name, args, agent, signal = new AbortController().signal) {
+      return tools.find(tool => tool.name === `codegraph_${name}`).execute(args, { agent, signal })
+    },
     inserted: listeners.get('agent/inbox/inserted')?.[0],
     emit(event, payload) {
       for (const handler of listeners.get(event) || []) handler(payload)
@@ -245,6 +249,117 @@ test('frontload prioritizes named members in prompt order before a large same-fi
   }
 })
 
+async function prefetch(workspace, prompt, results, expected) {
+  const member = ({ cwd }) => relative(workspace, cwd).replaceAll('\\', '/')
+  const harness = createHarness({ autoOutput: call => results[member(call)] })
+  const { agent, injected } = makeAgent(workspace)
+  await submit(harness, agent, prompt)
+  assert.deepEqual(harness.calls.map(member), expected, prompt)
+  assert.equal(injected.length, expected.length ? 1 : 0, prompt)
+  if (!injected.length) return
+  const text = injected[0].content[0].text
+  return text.slice(text.indexOf('\n') + 1, text.lastIndexOf('\n</codegraph_context>'))
+}
+
+test('frontload distinguishes an article from a repository qualifier', async () => {
+  const workspace = createWorkspace(['a', 'b'])
+  const results = {
+    a: { stdout: 'price.ts:1 function priceRoute() {}' },
+    b: { stdout: 'caller.ts:7 return priceRoute()' }
+  }
+  await prefetch(workspace, '只看 a 仓的 priceRoute 定义', results, [])
+  assert.equal(await prefetch(workspace, '只看 a 仓的 priceRoute 源码定义', results, ['a']), `## a\n${results.a.stdout}`)
+  const body = await prefetch(workspace, 'Who calls a shared priceRoute?', results, ['a', 'b'])
+  assert.ok(body.includes(`## b\n${results.b.stdout}`))
+})
+
+test('frontload ignores an article before an explicit repository scope', async () => {
+  const workspace = createWorkspace(['a', 'h'])
+  const results = {
+    a: { stdout: 'a.ts:4 priceRoute()' },
+    h: { stdout: 'h.ts:8 priceRoute()' }
+  }
+  const body = await prefetch(workspace, 'Who calls a shared priceRoute in h?', results, ['h'])
+  assert.equal(body, `## h\n${results.h.stdout}`)
+})
+
+for (const [scope, expected] of [
+  ['h, g, and f', ['h', 'g', 'f']],
+  ['h and a shared helper in g', ['h', 'g']]
+]) {
+  test(`frontload respects the member list in ${scope}`, async () => {
+    const names = ['a', 'f', 'g', 'h']
+    const results = Object.fromEntries(names.map(name => [name, { stdout: usefulResult() }]))
+    await prefetch(createWorkspace(names), `Who calls priceRoute in ${scope}?`, results, expected)
+  })
+}
+
+test('frontload searches the named path first and all other repos too', async () => {
+  const names = ['web/api', 'mobile/api', 'other']
+  const workspace = createWorkspace(names)
+  const member = ({ cwd }) => relative(workspace, cwd).replaceAll('\\', '/')
+  const harness = createHarness({ autoOutput: call => ({ stdout: `${member(call)}/caller.ts:8 priceRoute()` }) })
+  const { agent, injected } = makeAgent(workspace)
+  await submit(harness, agent, 'Who calls priceRoute in web/api and all other repos?')
+  const calls = harness.calls.map(member)
+  assert.equal(calls[0], 'web/api')
+  assert.deepEqual(calls.sort(), names.sort())
+  assert.equal(injected.length, 1)
+  assert.ok(injected[0].content[0].text.includes('## mobile/api\nmobile/api/caller.ts:8 priceRoute()'))
+})
+
+test('frontload respects grouped paths without treating cross-repo examples as limits', async () => {
+  const web = 'web/api', mobile = 'mobile/api'
+  const workspace = createWorkspace([web, mobile])
+  const results = {
+    [web]: { stdout: 'web.ts:4 priceRoute()\n' + 'x'.repeat(8000) },
+    [mobile]: { stdout: 'mobile.ts:8 priceRoute()' }
+  }
+  for (const [prompt, expected] of [
+    ['Who calls priceRoute in web/api?', [web]],
+    ['Who calls priceRoute in api?', [mobile, web]],
+    ['Who calls priceRoute across all repositories including ./web/api?', [web, mobile]],
+    ['跨仓找出 priceRoute 的所有调用方，包括 web/api', [web, mobile]]
+  ]) {
+    const body = await prefetch(workspace, prompt, results, expected)
+    assert.equal(body, expected.map(name => `## ${name}\n${results[name].stdout}`).join('\n\n'))
+  }
+})
+
+function targetMember(workspace, argv) {
+  return relative(workspace, argv[argv.indexOf('--path') + 1]).replaceAll('\\', '/')
+}
+
+test('a full path outranks a different member leaf at the same position', async () => {
+  const workspace = createWorkspace(['mobile/web', 'web/api'])
+  const query = 'Who calls priceRoute in web/api?'
+  const hit = { stdout: 'caller.ts:7 return priceRoute()' }
+  await prefetch(workspace, query, { 'mobile/web': hit, 'web/api': hit }, ['web/api'])
+  const harness = createHarness({ autoOutput: () => hit })
+  const text = await harness.execute('explore', { query }, makeAgent(workspace).agent)
+  assert.deepEqual(harness.calls.map(({ argv }) => targetMember(workspace, argv)), ['web/api'])
+  assert.ok(text.includes(`## web/api\n${hit.stdout}`))
+})
+
+test('a named miss or failure leaves only the answering member in context', async () => {
+  const workspace = createWorkspace(['a', 'b'])
+  const a = { stdout: 'caller.ts:7 return priceRoute()' }
+  for (const b of [{ stdout: 'Found 0 symbols' }, { exitCode: 1, stderr: 'timeout' }]) {
+    const body = await prefetch(workspace, '谁调用了 b 仓中的 priceRoute？', { a, b }, ['b', 'a'])
+    assert.equal(body, `## a\n${a.stdout}`)
+  }
+})
+
+test('a long first hit cannot hide fallback evidence after another named member misses', async () => {
+  const workspace = createWorkspace(['a', 'g', 'h'])
+  const h = { stdout: usefulResult().padEnd(8000, 'x') }
+  const a = { stdout: 'caller.ts:7 return priceRoute()' }
+  for (const g of [{ stdout: 'Found 0 symbols' }, { exitCode: 1, stderr: 'timeout' }]) {
+    const body = await prefetch(workspace, 'Who calls priceRoute in h and g?', { a, g, h }, ['h', 'g', 'a'])
+    assert.equal(body, `## h\n${h.stdout}\n\n## a\n${a.stdout}`)
+  }
+})
+
 test('long named hits share 12000 characters including headings, separators and truncation notices', async () => {
   const workspace = createWorkspace()
   for (const names of [['member-7'], ['member-7', 'member-6']]) {
@@ -259,6 +374,33 @@ test('long named hits share 12000 characters including headings, separators and 
     assert.equal(body.match(/truncated/g).length, names.length)
   }
 })
+
+for (const [sizes, offset, cuts] of [
+  [[13000, 500], 7500, 1], [[500, 13000], 7500, 1],
+  [[13000, 13000], 5700, 2], [[13000, 500, 2600, 300, 13000, 800], 3700, 2],
+  [[11497, 500], 7500, 0], [[11498, 500], 7500, 0], [[11499, 500], 7500, 1]
+]) {
+  test(`frontload preserves source lines across ${sizes.join(' + ')} characters`, async () => {
+    const names = sizes.map((_, i) => `member-${i}`)
+    const targets = names.map(name => `\n${name}.ts:42 return priceRoute()\n`)
+    const results = {}
+    const chunks = names.map((name, i) => {
+      const header = `## ${name}\n`
+      const prefix = (header + usefulResult()).padEnd(Math.min(offset, sizes[i] - targets[i].length - 1), 'x')
+      const chunk = (prefix + targets[i]).padEnd(sizes[i], 'y')
+      results[name] = { stdout: chunk.slice(header.length) }
+      return chunk
+    })
+    const body = await prefetch(createWorkspace(), `Who calls main in ${names.join(' and ')}?`, results, names)
+    assert.ok(body.length <= 12000)
+    if (!cuts) assert.equal(body, chunks.join('\n\n'))
+    for (const [i, name] of names.entries()) {
+      assert.ok(body.includes(`## ${name}\n${usefulResult()}`))
+      assert.ok(body.includes(targets[i]), `${name} source line missing from ${body.length} characters`)
+    }
+    assert.equal(body.match(/truncated/g)?.length ?? 0, cuts)
+  })
+}
 
 test('frontload ignores member substrings and shares a single deadline even for a named miss', async (t) => {
   const names = ['alpha', 'beta', 'delta', 'gamma', 'lambda', 'omega', 'api', 'app']
@@ -286,6 +428,22 @@ test('frontload ignores member substrings and shares a single deadline even for 
   await submit(harness, agent, 'Who calls main in omega?')
   assert.deepEqual(harness.calls.map(c => basename(c.cwd)), ['omega'])
   assert.equal(injected.length, 0)
+})
+
+test('a useful result arriving after the deadline is discarded and can retry immediately', async (t) => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const harness = createHarness({ autoOutput() {
+    if (harness.calls.length === 1) now += 45001
+    return { stdout: usefulResult() }
+  } })
+  const { agent, injected } = makeAgent(createWorkspace(['a', 'h']))
+  const prompt = 'Who calls main in h?'
+  await submit(harness, agent, prompt)
+  assert.equal(injected.length, 0)
+  await submit(harness, agent, prompt)
+  assert.deepEqual(harness.calls.map(c => basename(c.cwd)), ['h', 'h'])
+  assert.equal(injected.length, 1)
 })
 
 test('frontload drops stale slow results after replacement, disposal, or directory change', async () => {
@@ -405,4 +563,40 @@ test('a changed member or a newly indexed member refreshes the whole workspace',
   await repeat()
   assert.equal(injected.length, 4)
   assert.match(injected.at(-1).content[0].text, /## member-1/)
+})
+
+test('multi-repo tools propagate cancellation during a member call instead of probing another', async () => {
+  const { agent } = makeAgent(createWorkspace(['a', 'b']))
+  for (const [name, args] of [
+    ['status', {}], ['files', {}], ['query', { search: 'main' }],
+    ['node', { name: 'main' }], ['callers', { symbol: 'main' }]
+  ]) {
+    const controller = new AbortController()
+    const harness = createHarness({ autoOutput() {
+      controller.abort()
+      return { exitCode: 1, stderr: 'interrupted' }
+    } })
+    await assert.rejects(harness.execute(name, args, agent, controller.signal), error => error === controller.signal.reason, name)
+    assert.equal(harness.calls.length, 1, name)
+  }
+})
+
+test('affected routes files output to its member but keeps repo-local paths shared', async () => {
+  const workspace = createWorkspace(['mobile/api', 'web/api'])
+  const { agent } = makeAgent(workspace)
+  const harness = createHarness({ autoOutput: () => ({ stdout: '[{"path":"src/x.ts"}]' }) })
+  const { files } = JSON.parse(await harness.execute('files', {}, agent))
+  const web = files.find(file => file.member === 'web/api').path
+  assert.equal(web, 'web/api/src/x.ts')
+  const local = 'src/common.ts'
+  async function routed(paths) {
+    const start = harness.calls.length
+    await harness.execute('affected', { files: paths }, agent)
+    return harness.calls.slice(start).map(({ argv }) => [
+      targetMember(workspace, argv), ...argv.slice(argv.indexOf('-d') + 2)
+    ])
+  }
+  assert.deepEqual(await routed([web]), [['web/api', 'src/x.ts']])
+  assert.deepEqual(await routed([web, local]), [['mobile/api', local], ['web/api', 'src/x.ts', local]])
+  assert.deepEqual(await routed([local]), [['mobile/api', local], ['web/api', local]])
 })
